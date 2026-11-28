@@ -131,6 +131,7 @@ impl MapConfig {
 pub struct MapSimulationPlugin {
     pub config: MapConfig,
     pub pmtiles_url: String,
+    #[cfg(not(target_arch = "wasm32"))]
     pub mbtiles_path: String,
 }
 
@@ -290,6 +291,8 @@ fn setup_tile_source(
     commands.insert_resource(TileSourceReceiver(rx));
 
     let url = plugin.pmtiles_url.clone();
+
+    #[cfg(not(target_arch = "wasm32"))]
     let path = plugin.mbtiles_path.clone();
     spawn_task(
         async move {

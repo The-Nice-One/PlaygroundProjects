@@ -19,7 +19,6 @@ opt-level = 3
 opt-level = "z"
 lto = true
 codegen-units = 1
-strip = true
 panic = "abort"
 
 [profile.dist]
@@ -27,7 +26,6 @@ inherits = "release"
 opt-level = 3
 lto = true
 codegen-units = 1
-strip = true
 
 [features]
 dev = ["bevy/dynamic_linking"]
@@ -79,7 +77,6 @@ web-sys = { version = "0.3", features = [
 ] }
 send_wrapper = { version = "0.6", features = ["futures"] }
 console_error_panic_hook = "0.1"
-getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [build-dependencies]
 embed-resource = "1"

@@ -4720,7 +4720,6 @@ dependencies = [
  "embed-resource",
  "flate2",
  "geo-types",
- "getrandom 0.4.3",
  "js-sys",
  "log",
  "mbtiles",

@@ -145,20 +145,25 @@ pub fn poll_lot_db_load(
 }
 
 // Async helpers
-
+#[cfg(not(target_arch = "wasm32"))]
 async fn get_compressed_bytes(url: &str) -> Result<Vec<u8>, String> {
-    #[cfg(not(target_arch = "wasm32"))]
     return Ok(tokio::fs::read(url)
         .await
         .map_err(|e| format!("read '{url}': {e}"))?);
-
-    #[cfg(target_arch = "wasm32")]
-    Ok(vec![])
 }
 
 async fn load_and_parse(url: &str) -> Result<LotDatabase, String> {
+    #[cfg(not(target_arch = "wasm32"))]
     let compressed = if RUN_LOCAL {
         get_compressed_bytes(url).await?
+    } else {
+        http_get_bytes(url).await?
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let compressed = if RUN_LOCAL {
+        error!("Local Lot Data loading is not supported on WASM");
+        vec![]
     } else {
         http_get_bytes(url).await?
     };

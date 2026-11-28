@@ -32,6 +32,8 @@ use crate::plugin::{MapConfig, MapSimulationPlugin};
 pub const RUN_LOCAL: bool = false;
 
 const PMTILES_URL: &str = "https://content-spf.funguylabs.app/user-uploads/new-york.pmtiles";
+
+#[cfg(not(target_arch = "wasm32"))]
 const MBTILES_PATH: &str = "./res/new-york.mbtiles";
 
 /// Top-level plugin for the simulation.
@@ -56,6 +58,7 @@ impl Plugin for AppPlugin {
         app.add_plugins(MapSimulationPlugin {
             config,
             pmtiles_url: PMTILES_URL.to_string(),
+            #[cfg(not(target_arch = "wasm32"))]
             mbtiles_path: MBTILES_PATH.to_string(),
         })
         .add_systems(Startup, setup_scene);

@@ -2,8 +2,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use bevy::prelude::*;
-use bevy::window::WindowMode;
 use non_market_housing_simulation::AppPlugin;
+
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::window::WindowMode;
 
 fn main() {
     // Redirect panics to the browser console on WASM.
