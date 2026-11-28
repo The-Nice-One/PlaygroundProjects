@@ -288,7 +288,7 @@
 					"ios-src/",
 				);
 				INFOPLIST_FILE = "ios-src/Info.plist";
-				IPHONEOS_DEPLOYMENT_TARGET = 12.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -309,6 +309,8 @@
 					"$(inherited)",
 					"-lmobile",
 					"-lc++abi",
+					"-framework",
+                    CoreGraphics,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER /* Todo */ = the-nice-one.dev.non-market-housing-simulation;
 				SDKROOT = iphoneos;
@@ -396,7 +398,7 @@
 					"ios-src/",
 				);
 				INFOPLIST_FILE = "ios-src/Info.plist";
-				IPHONEOS_DEPLOYMENT_TARGET = 12.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -417,6 +419,8 @@
 					"$(inherited)",
 					"-lmobile",
 					"-lc++abi",
+					"-framework",
+                    CoreGraphics,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER /* Todo */ = the-nice-one.dev.non-market-housing-simulation;
 				SDKROOT = iphoneos;
