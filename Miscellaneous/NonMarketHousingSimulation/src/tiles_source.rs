@@ -5,8 +5,7 @@ use crate::loader::TileSource;
 use crate::tile_backend::BrowserHttpBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tile_backend::ReqwestHttpBackend;
-use async_lock::Mutex;
-use pmtiles::{AsyncPmTilesReader, TileCoord as PmtCoord, TileId};
+use pmtiles::{AsyncPmTilesReader, HashMapCache, TileCoord as PmtCoord, TileId};
 use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,7 +14,9 @@ type Backend = ReqwestHttpBackend;
 type Backend = BrowserHttpBackend;
 
 pub struct PmTilesTileSource {
-    reader: Arc<Mutex<AsyncPmTilesReader<Backend>>>,
+    /// `AsyncPmTilesReader::get_tile` takes `&self` and `HashMapCache` uses an
+    /// internal `RwLock`, allowing concurrent tile range fetches without a mutex.
+    reader: Arc<AsyncPmTilesReader<Backend, HashMapCache>>,
 }
 
 impl PmTilesTileSource {
@@ -30,12 +31,12 @@ impl PmTilesTileSource {
         #[cfg(target_arch = "wasm32")]
         let backend = BrowserHttpBackend { url };
 
-        let reader = AsyncPmTilesReader::try_from_source(backend)
+        let reader = AsyncPmTilesReader::try_from_source_and_cache(backend, HashMapCache::default())
             .await
             .map_err(|e| format!("PMTiles reader init fail: {:?}", e))?;
 
         Ok(Self {
-            reader: Arc::new(Mutex::new(reader)),
+            reader: Arc::new(reader),
         })
     }
 }
@@ -50,9 +51,12 @@ impl TileSource for PmTilesTileSource {
     {
         let reader = Arc::clone(&self.reader);
         Box::pin(async move {
-            let tile_id = TileId::from(PmtCoord::new(z, x, y).unwrap());
-            let r = reader.lock().await;
-            Ok(r.get_tile(tile_id)
+            let Ok(pmt_coord) = PmtCoord::new(z, x, y) else {
+                return Ok(None);
+            };
+            let tile_id = TileId::from(pmt_coord);
+            Ok(reader
+                .get_tile(tile_id)
                 .await
                 .map_err(|e| format!("{:?}", e))?
                 .map(|b| b.to_vec()))

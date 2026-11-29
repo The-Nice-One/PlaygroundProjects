@@ -17,6 +17,7 @@ mod mesher;
 mod plugin;
 mod renderer;
 mod sim_budget;
+mod spatial_grid;
 mod streaming;
 mod style;
 mod tile_backend;

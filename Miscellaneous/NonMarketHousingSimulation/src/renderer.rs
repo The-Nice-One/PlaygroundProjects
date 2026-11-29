@@ -1,13 +1,19 @@
-//! Feature renderers for buildings, lines, polygons, and off-thread rendering snapshot.
+//! Feature renderers for buildings, lines, polygons, and off-thread tile meshing.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 
+use crate::building_colors::tier_srgb_color;
 use crate::components::{OwnershipTier, TileCoord};
-use crate::mesher::{MeshData, geometry_to_mesh, geometry_to_mesh_2d};
+use crate::lot_database::BinTiers;
+use crate::mesher::{
+    EarcutScratch, MeshData, append_geometry_to_mesh, append_geometry_to_mesh_2d,
+};
 use crate::plugin::{MapConfig, RenderMode};
+use crate::spatial_grid::{BuildingEntry, BuildingSpatialGrid, TileSpatialGrid};
 use crate::style::road_class_width;
 use crate::types::ParsedFeature;
 
@@ -33,23 +39,10 @@ pub fn is_ferry_class(class: &str) -> bool {
     class == "ferry"
 }
 
-/// Per-building axis-aligned bounding box used for invisible picking cuboids.
-#[derive(Debug, Clone)]
-pub struct BuildingProxy {
-    pub bin: u32,
-    pub tier: u8,
-    /// The geometry for this building.
-    pub mesh: Mesh,
-    /// Center in tile-local world space.
-    pub center: Vec3,
-    /// Half-extents of the bounding box for the hitbox.
-    pub half_extents: Vec3,
-}
-
 // Feature renderer trait
 
 pub trait FeatureRenderer: Send + Sync {
-    fn mesh_feature(
+    fn append_feature(
         &self,
         feature: &ParsedFeature,
         layer: &str,
@@ -57,8 +50,9 @@ pub trait FeatureRenderer: Send + Sync {
         config: &MapConfig,
         mode: &RenderMode,
         color: [f32; 4],
-        point_out: &mut Vec<[f32; 3]>,
-    ) -> Option<MeshData>;
+        scratch: &mut EarcutScratch,
+        out: &mut MeshData,
+    ) -> bool;
 
     fn material_key(&self) -> &'static str;
 }
@@ -72,7 +66,7 @@ impl FeatureRenderer for BuildingRenderer {
         "building"
     }
 
-    fn mesh_feature(
+    fn append_feature(
         &self,
         feature: &ParsedFeature,
         _layer: &str,
@@ -80,18 +74,28 @@ impl FeatureRenderer for BuildingRenderer {
         config: &MapConfig,
         mode: &RenderMode,
         color: [f32; 4],
-        points: &mut Vec<[f32; 3]>,
-    ) -> Option<MeshData> {
+        scratch: &mut EarcutScratch,
+        out: &mut MeshData,
+    ) -> bool {
         let scale = config.tile_scale;
         let hs = config.height_scale;
         if *mode == RenderMode::Mode2D {
-            geometry_to_mesh_2d(&feature.geometry, scale, 0.0, 0.0, color, points)
+            append_geometry_to_mesh_2d(&feature.geometry, scale, 0.0, 0.0, color, scratch, out)
         } else {
             let render_min = feature.prop_f32("render_min_height").unwrap_or(0.0) * hs;
             let render_top = feature.prop_f32("render_height").unwrap_or(3.66) * hs;
-            let top = config.ground_y + render_top;
             let bot = config.ground_y + render_min;
-            geometry_to_mesh(&feature.geometry, scale, bot, Some(top), 0.0, color, points)
+            let top = (config.ground_y + render_top).max(bot + 0.5 * hs);
+            append_geometry_to_mesh(
+                &feature.geometry,
+                scale,
+                bot,
+                Some(top),
+                0.0,
+                color,
+                scratch,
+                out,
+            )
         }
     }
 }
@@ -103,7 +107,7 @@ impl FeatureRenderer for FlatPolygonRenderer {
         "flat"
     }
 
-    fn mesh_feature(
+    fn append_feature(
         &self,
         feature: &ParsedFeature,
         _layer: &str,
@@ -111,28 +115,30 @@ impl FeatureRenderer for FlatPolygonRenderer {
         config: &MapConfig,
         mode: &RenderMode,
         color: [f32; 4],
-        points: &mut Vec<[f32; 3]>,
-    ) -> Option<MeshData> {
-        // z/y offset is applied at the entity Transform level in loader.rs.
-        // This avoids 2D sort order confusion and 3D z-fighting from geometry floating at different heights.
+        scratch: &mut EarcutScratch,
+        out: &mut MeshData,
+    ) -> bool {
+        // Z/Y offset is applied at the entity Transform level in loader.rs.
         if *mode == RenderMode::Mode2D {
-            geometry_to_mesh_2d(
+            append_geometry_to_mesh_2d(
                 &feature.geometry,
                 config.tile_scale,
                 0.0,
                 0.0,
                 color,
-                points,
+                scratch,
+                out,
             )
         } else {
-            geometry_to_mesh(
+            append_geometry_to_mesh(
                 &feature.geometry,
                 config.tile_scale,
                 config.ground_y,
                 None,
                 0.0,
                 color,
-                points,
+                scratch,
+                out,
             )
         }
     }
@@ -147,7 +153,7 @@ impl FeatureRenderer for LineRenderer {
         "line"
     }
 
-    fn mesh_feature(
+    fn append_feature(
         &self,
         feature: &ParsedFeature,
         _layer: &str,
@@ -155,46 +161,39 @@ impl FeatureRenderer for LineRenderer {
         config: &MapConfig,
         mode: &RenderMode,
         color: [f32; 4],
-        points: &mut Vec<[f32; 3]>,
-    ) -> Option<MeshData> {
+        scratch: &mut EarcutScratch,
+        out: &mut MeshData,
+    ) -> bool {
         let class = feature.prop_str("class").unwrap_or("residential");
         let brunnel = feature.prop_str("brunnel").unwrap_or("");
-        let tunnel = brunnel == "tunnel";
 
-        // Ignore ferry lines
-        if is_ferry_class(class) {
-            return None;
-        }
-        // Rail classes are handled by RailLineRenderer.
-        if is_rail_class(class) {
-            return None;
-        }
-        // Skip road sections that pass through tunnels.
-        if tunnel {
-            return None;
+        if is_ferry_class(class) || is_rail_class(class) || brunnel == "tunnel" {
+            return false;
         }
 
         let width = self
             .width_override
             .unwrap_or_else(|| road_class_width(class, config.tile_scale));
         if *mode == RenderMode::Mode2D {
-            geometry_to_mesh_2d(
+            append_geometry_to_mesh_2d(
                 &feature.geometry,
                 config.tile_scale,
-                1.0,
+                0.0,
                 width,
                 color,
-                points,
+                scratch,
+                out,
             )
         } else {
-            geometry_to_mesh(
+            append_geometry_to_mesh(
                 &feature.geometry,
                 config.tile_scale,
                 config.ground_y + 0.01,
                 None,
                 width,
                 color,
-                points,
+                scratch,
+                out,
             )
         }
     }
@@ -209,7 +208,7 @@ impl FeatureRenderer for RailLineRenderer {
         "rail_line"
     }
 
-    fn mesh_feature(
+    fn append_feature(
         &self,
         feature: &ParsedFeature,
         _layer: &str,
@@ -217,40 +216,38 @@ impl FeatureRenderer for RailLineRenderer {
         config: &MapConfig,
         mode: &RenderMode,
         color: [f32; 4],
-        points: &mut Vec<[f32; 3]>,
-    ) -> Option<MeshData> {
+        scratch: &mut EarcutScratch,
+        out: &mut MeshData,
+    ) -> bool {
         let class = feature.prop_str("class").unwrap_or("");
         let brunnel = feature.prop_str("brunnel").unwrap_or("");
 
-        // Only render rails
-        if !is_rail_class(class) || is_ferry_class(class) {
-            return None;
-        }
-        // Ignore tunnel segments.
-        if brunnel == "tunnel" {
-            return None;
+        if !is_rail_class(class) || is_ferry_class(class) || brunnel == "tunnel" {
+            return false;
         }
 
         let width = road_class_width("rail", config.tile_scale);
         if *mode == RenderMode::Mode2D {
-            geometry_to_mesh_2d(
+            append_geometry_to_mesh_2d(
                 &feature.geometry,
                 config.tile_scale,
-                1.0,
+                0.0,
                 width,
                 color,
-                points,
+                scratch,
+                out,
             )
         } else {
             // Slight y-lift so rail sits just above road surfaces in 3D without z-fighting.
-            geometry_to_mesh(
+            append_geometry_to_mesh(
                 &feature.geometry,
                 config.tile_scale,
                 config.ground_y + 0.02,
                 None,
                 width,
                 color,
-                points,
+                scratch,
+                out,
             )
         }
     }
@@ -272,7 +269,7 @@ impl RendererRegistry {
     pub fn snapshot(
         &self,
         config: MapConfig,
-        bin_tiers: Arc<HashMap<u32, u8>>,
+        bin_tiers: BinTiers,
         mode: RenderMode,
     ) -> RendererSnapshot {
         RendererSnapshot {
@@ -292,7 +289,7 @@ pub struct RendererSnapshot {
     renderers: HashMap<String, Arc<dyn FeatureRenderer>>,
     default: Option<Arc<dyn FeatureRenderer>>,
     pub config: MapConfig,
-    pub bin_tiers: Arc<HashMap<u32, u8>>,
+    pub bin_tiers: BinTiers,
     pub mode: RenderMode,
 }
 
@@ -301,21 +298,31 @@ impl RendererSnapshot {
         self.renderers.get(layer).or(self.default.as_ref())
     }
 
-    /// Merge all features of a non-building layer into a single `MeshData`.
-    pub fn build_layer(
+    /// Returns true if an MVT layer name has any active renderer and should be decoded.
+    pub fn wants_layer(&self, layer: &str) -> bool {
+        if layer == "waterway" {
+            return false;
+        }
+        matches!(layer, "building" | "aeroway" | "transportation")
+            || self.get_renderer(layer).is_some()
+    }
+
+    /// Merge all features in `features` of a non-building layer into a single GPU `Mesh`.
+    pub fn build_layer_refs(
         &self,
         layer: &str,
-        features: &[ParsedFeature],
+        features: &[&ParsedFeature],
         coord: TileCoord,
-        point_out: &mut Vec<[f32; 3]>,
-    ) -> Option<(MeshData, String)> {
-        if matches!(layer, "waterway") {
+        scratch: &mut EarcutScratch,
+    ) -> Option<(Mesh, String)> {
+        if layer == "waterway" || features.is_empty() {
             return None;
         }
 
         let renderer = self.get_renderer(layer)?;
+        let is_2d = self.mode == RenderMode::Mode2D;
 
-        let color = if self.mode == RenderMode::Mode2D {
+        let color = if is_2d {
             crate::style::layer_style(layer)
                 .color
                 .to_linear()
@@ -328,105 +335,126 @@ impl RendererSnapshot {
 
         let mut combined = MeshData::default();
         for feature in features {
-            if let Some(md) = renderer.mesh_feature(
+            renderer.append_feature(
                 feature,
                 layer,
                 coord,
                 &self.config,
                 &self.mode,
                 color,
-                point_out,
-            ) {
-                combined.merge(md);
-            }
+                scratch,
+                &mut combined,
+            );
         }
         if combined.is_empty() {
             return None;
         }
-        Some((combined, mat_key))
+
+        // Only 2D meshes read vertex colors on non-building layers; 3D uses StandardMaterial base_color.
+        let mesh = combined.into_bevy_mesh(is_2d, RenderAssetUsages::RENDER_WORLD, is_2d);
+        Some((mesh, mat_key))
     }
 
-    /// Build the building layer into a single unified mesh using vertex colors.
+    /// Merge ALL buildings in the tile into a single unified vertex-colored `Mesh`,
+    /// while indexing interactive `LotDatabase` buildings into an off-thread `TileSpatialGrid`.
     pub fn build_building_layer_unified(
         &self,
         features: &[ParsedFeature],
         coord: TileCoord,
-        point_out: &mut Vec<[f32; 3]>,
-    ) -> (Option<MeshData>, Vec<BuildingProxy>) {
-        use crate::building_colors::tier_srgb_color;
-        let renderer = match self.get_renderer("building") {
-            Some(r) => r,
-            None => return (None, Vec::new()),
+        scratch: &mut EarcutScratch,
+    ) -> (Option<Mesh>, TileSpatialGrid) {
+        let is_2d = self.mode == RenderMode::Mode2D;
+        let tile_origin =
+            BuildingSpatialGrid::tile_origin_for_mode(&self.config, coord, self.mode.clone());
+
+        let Some(renderer) = self.get_renderer("building") else {
+            return (
+                None,
+                TileSpatialGrid::build(coord, tile_origin, is_2d, Vec::new()),
+            );
         };
 
         let mut combined = MeshData::default();
-        let mut proxies: Vec<BuildingProxy> = Vec::new();
+        let mut entries: Vec<BuildingEntry> = Vec::new();
 
         for feature in features {
             let bin = feature
                 .prop_str("bin")
                 .and_then(|s| s.trim().parse::<u32>().ok())
                 .unwrap_or(0);
-            let tier = if bin > 0 {
-                *self.bin_tiers.get(&bin).unwrap_or(&OwnershipTier::MARKET)
-            } else {
-                OwnershipTier::MARKET
-            };
 
-            // Proxies always use pure white vertex colors allowing dynamic materials
-            // to accurately reflect player changes without mixing colors.
-            // Generic baked buildings encode standard default tier color.
-            let mesh_color = if bin > 0 {
-                [1.0, 1.0, 1.0, 1.0]
+            let db_tier = if bin > 0 {
+                self.bin_tiers.tier_for(bin)
             } else {
-                tier_srgb_color(tier).to_linear().to_f32_array()
+                None
             };
+            let tier = db_tier.unwrap_or(OwnershipTier::MARKET);
+            let color = tier_srgb_color(tier).to_linear().to_f32_array();
 
-            let Some(md) = renderer.mesh_feature(
+            let vert_start = combined.positions.len() as u32;
+            let index_start = combined.indices.len() as u32;
+
+            let added = renderer.append_feature(
                 feature,
                 "building",
                 coord,
                 &self.config,
                 &self.mode,
-                mesh_color,
-                point_out,
-            ) else {
+                color,
+                scratch,
+                &mut combined,
+            );
+            if !added {
                 continue;
-            };
+            }
 
-            if bin > 0 {
-                if let Some((center, half_extents)) = calculate_aabb(&md) {
-                    proxies.push(BuildingProxy {
+            let vert_end = combined.positions.len() as u32;
+            let index_end = combined.indices.len() as u32;
+
+            // Only buildings present in LotDatabase can be inspected, converted, or built on.
+            if db_tier.is_some() {
+                if let Some((min, max)) =
+                    slice_aabb(&combined.positions[vert_start as usize..vert_end as usize])
+                {
+                    entries.push(BuildingEntry {
                         bin,
-                        tier,
-                        mesh: md.into_bevy_mesh(),
-                        center,
-                        half_extents: half_extents + Vec3::splat(0.05),
+                        min,
+                        max,
+                        center: (min + max) * 0.5,
+                        vert_start,
+                        vert_end,
+                        index_start,
+                        index_end,
                     });
                 }
-            } else {
-                combined.merge(md);
             }
         }
 
-        (Some(combined).filter(|m| !m.is_empty()), proxies)
+        let mesh = if combined.is_empty() {
+            None
+        } else {
+            Some(combined.into_bevy_mesh(
+                true,
+                RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+                true,
+            ))
+        };
+
+        let grid = TileSpatialGrid::build(coord, tile_origin, is_2d, entries);
+        (mesh, grid)
     }
 }
 
-fn calculate_aabb(md: &MeshData) -> Option<(Vec3, Vec3)> {
-    if md.positions.is_empty() {
+fn slice_aabb(positions: &[[f32; 3]]) -> Option<(Vec3, Vec3)> {
+    if positions.is_empty() {
         return None;
     }
 
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
-    for &[x, y, z] in &md.positions {
+    for &[x, y, z] in positions {
         min = min.min(Vec3::new(x, y, z));
         max = max.max(Vec3::new(x, y, z));
     }
-
-    let center = (min + max) * 0.5;
-    let half_extents = (max - min) * 0.5;
-
-    Some((center, half_extents))
+    Some((min, max))
 }

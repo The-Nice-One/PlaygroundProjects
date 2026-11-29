@@ -1,4 +1,4 @@
-//! Native and WASM HTTP backends for fetching map tile ranges.
+//! Native and WASM HTTP backends for fetching map tile ranges and lookup data.
 
 use pmtiles::{AsyncBackend, BackendResponse, PmtError};
 
@@ -24,6 +24,14 @@ impl AsyncBackend for ReqwestHttpBackend {
             .send()
             .await
             .map_err(|e| PmtError::DirectoryCacheError(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            return Err(PmtError::DirectoryCacheError(format!(
+                "HTTP {} for {}",
+                resp.status(),
+                self.url
+            )));
+        }
 
         let data = resp
             .bytes()
@@ -108,6 +116,9 @@ pub async fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let resp = reqwest::get(url).await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {} for {}", resp.status(), url));
+        }
         let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
         Ok(bytes.to_vec())
     }
@@ -124,6 +135,9 @@ pub async fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
         let wrapped_fetch = SendWrapper::new(JsFuture::from(request_promise));
         let resp_value = wrapped_fetch.await.map_err(|_| "Fetch fail")?;
         let response: Response = resp_value.dyn_into().map_err(|_| "Type fail")?;
+        if !response.ok() {
+            return Err(format!("HTTP {} for {}", response.status(), url));
+        }
         let buffer_promise = response.array_buffer().map_err(|_| "Buffer fail")?;
         let wrapped_buffer = SendWrapper::new(JsFuture::from(buffer_promise));
         let buffer_value = wrapped_buffer.await.map_err(|_| "Buffer res fail")?;

@@ -21,20 +21,19 @@ pub struct UnloadTileEvent {
 #[derive(Event, Message, Debug, Default, Clone)]
 pub struct SelectionClearedEvent;
 
-/// Fired when the user clicks a building proxy that has `LotData`.
+/// Fired when the user clicks a building that has `LotData`.
 /// Used by `building_panel::update_building_panel_system`.
 #[derive(Event, Message, Debug, Clone)]
 pub struct ShowBuildingPanel {
-    pub entity: Entity,
+    pub bin: u32,
 }
 
 // Simulation actions
 
-/// Written by the "Convert to Non-Market" button in the building panel.
+/// Written by the "Convert to Non-Market" button in the building panel or mass drag.
 /// Used by `sim_budget::process_convert_actions_system`.
 #[derive(Event, Message, Debug, Clone)]
 pub struct ConvertBuildingAction {
-    pub entity: Entity,
     pub bin: u32,
 }
 
@@ -42,7 +41,6 @@ pub struct ConvertBuildingAction {
 /// Used by `sim_budget::process_build_actions_system`.
 #[derive(Event, Message, Debug, Clone)]
 pub struct BuildOnLotAction {
-    pub entity: Entity,
     pub bin: u32,
 }
 

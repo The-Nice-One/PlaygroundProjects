@@ -7,7 +7,7 @@ use crate::building_panel::{
     LodToggleFill, ToggleKnob, ToggleTrack, hide_building_panel_system, spawn_hud,
     update_building_panel_system, update_hud_system,
 };
-use crate::cache::{ColorMaterialCache, MaterialCache, TileLruCache};
+use crate::cache::{ColorMaterialCache, MaterialCache, RawTileCache, TileLruCache};
 use crate::components::{MapCamera2d, MapCamera3d, TileCoord};
 use crate::events::{
     BuildOnLotAction, ConvertBuildingAction, LoadTileEvent, SelectionClearedEvent,
@@ -15,9 +15,8 @@ use crate::events::{
 };
 use crate::interaction::{
     DragState, HoverState, SelectionMode, SelectionState, clear_selection_system,
-    drag_selection_system, draw_selection_box_system, hover_building_2d_system, on_mesh_click,
-    on_mesh_out, on_mesh_over, pick_building_2d, toggle_selection_mode_system,
-    update_proxy_visuals_system,
+    click_building_system, drag_selection_system, draw_selection_box_system, hover_building_system,
+    spawn_highlight_overlays, sync_building_highlights_system, toggle_selection_mode_system,
 };
 use crate::loader::{
     ArcTileSource, TileQueue, TokioHandle, handle_load_events_system, process_loaded_tiles_system,
@@ -29,9 +28,10 @@ use crate::sim_budget::{
     HousingStats, SimulationBudget, advance_year_system, process_build_actions_system,
     process_convert_actions_system,
 };
+use crate::spatial_grid::BuildingSpatialGrid;
 use crate::streaming::{
-    CameraState, camera_tile_streaming_system, cull_building_proxies_system,
-    cull_map_layers_system, request_initial_tiles,
+    CameraState, TileStreamDirty, camera_controller_2d_system, camera_controller_system,
+    camera_tile_streaming_system, cull_map_layers_system, request_initial_tiles,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::tiles_source::PmTilesTileSource;
@@ -63,6 +63,15 @@ impl Default for LodOptimizationEnabled {
     fn default() -> Self {
         Self(true)
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+enum PlaySet {
+    Input,
+    Actions,
+    Clear,
+    Panels,
+    Visuals,
 }
 
 // Loading screen marker
@@ -136,7 +145,7 @@ pub struct MapSimulationPlugin {
 }
 
 #[derive(Resource)]
-struct TileSourceReceiver(tokio::sync::oneshot::Receiver<ArcTileSource>);
+struct TileSourceReceiver(tokio::sync::oneshot::Receiver<Result<ArcTileSource, String>>);
 
 impl Plugin for MapSimulationPlugin {
     fn build(&self, app: &mut App) {
@@ -155,15 +164,20 @@ impl Plugin for MapSimulationPlugin {
             .init_resource::<LodOptimizationEnabled>()
             .init_resource::<MaterialCache>()
             .init_resource::<ColorMaterialCache>()
-            .init_resource::<TileLruCache>()
+            .insert_resource(TileLruCache::new(self.config.lru_capacity))
+            .insert_resource(RawTileCache::new(self.config.lru_capacity))
+            .init_resource::<BuildingSpatialGrid>()
+            .init_resource::<TileStreamDirty>()
             .init_resource::<RendererRegistry>()
             .init_resource::<LotDatabase>()
             .init_resource::<BinTiers>()
             .init_resource::<SimulationBudget>()
             .init_resource::<HousingStats>()
-            .insert_resource(StaticTransformOptimizations::Enabled);
-
-        app.add_plugins(MeshPickingPlugin);
+            .insert_resource(GlobalAmbientLight {
+                color: Color::WHITE,
+                brightness: 200.0,
+                ..default()
+            });
 
         // Messages
         app.add_message::<LoadTileEvent>()
@@ -208,39 +222,46 @@ impl Plugin for MapSimulationPlugin {
         // Loading state
         app.add_systems(
             Update,
-            (poll_lot_db_load, poll_tile_source_load).run_if(in_state(AppState::Loading)),
+            poll_lot_db_load.run_if(in_state(AppState::Loading)),
+        );
+        app.add_systems(
+            Update,
+            poll_tile_source_load.run_if(resource_exists::<TileSourceReceiver>),
         );
         app.add_systems(OnExit(AppState::Loading), despawn_loading_screen);
 
-        // Startup
+        // Playing startup
         app.add_systems(
             OnEnter(AppState::Playing),
-            (request_initial_tiles, spawn_hud),
+            (request_initial_tiles, spawn_hud, spawn_highlight_overlays),
         );
 
-        // Playing
+        // Playing update pipelines
+        app.configure_sets(
+            Update,
+            (
+                PlaySet::Input,
+                PlaySet::Actions,
+                PlaySet::Clear,
+                PlaySet::Panels,
+                PlaySet::Visuals,
+            )
+                .chain(),
+        );
+
         app.add_systems(
             Update,
             (
+                (camera_controller_system, camera_controller_2d_system),
                 camera_tile_streaming_system,
-                crate::streaming::camera_controller_system,
-                crate::streaming::camera_controller_2d_system,
-                cull_building_proxies_system,
-                cull_map_layers_system,
                 handle_load_events_system,
                 process_loaded_tiles_system,
-                update_proxy_visuals_system,
-                toggle_selection_mode_system,
-                drag_selection_system,
-                draw_selection_box_system,
-                pick_building_2d,
-                hover_building_2d_system,
+                cull_map_layers_system,
             )
+                .chain()
                 .run_if(in_state(AppState::Playing)),
         );
 
-        // Execute unloads in PostUpdate to ensure interaction systems finish applying
-        // components for the frame.
         app.add_systems(
             PostUpdate,
             unload_tile_system.run_if(in_state(AppState::Playing)),
@@ -249,29 +270,35 @@ impl Plugin for MapSimulationPlugin {
         app.add_systems(
             Update,
             (
-                clear_selection_system,
-                update_building_panel_system,
-                hide_building_panel_system,
-                update_hud_system,
-                update_toggle_button_system,
+                toggle_selection_mode_system.in_set(PlaySet::Input),
+                (hover_building_system, click_building_system)
+                    .in_set(PlaySet::Input)
+                    .after(toggle_selection_mode_system)
+                    .run_if(resource_equals(SelectionMode::Single)),
+                drag_selection_system
+                    .in_set(PlaySet::Input)
+                    .after(toggle_selection_mode_system)
+                    .run_if(resource_equals(SelectionMode::Mass)),
+                draw_selection_box_system
+                    .in_set(PlaySet::Visuals)
+                    .run_if(resource_changed::<DragState>),
+                (
+                    process_convert_actions_system,
+                    process_build_actions_system,
+                    advance_year_system,
+                )
+                    .in_set(PlaySet::Actions),
+                clear_selection_system.in_set(PlaySet::Clear),
+                (update_building_panel_system, hide_building_panel_system).in_set(PlaySet::Panels),
+                (
+                    sync_building_highlights_system,
+                    update_hud_system,
+                    update_toggle_button_system,
+                )
+                    .in_set(PlaySet::Visuals),
             )
                 .run_if(in_state(AppState::Playing)),
         );
-
-        app.add_systems(
-            Update,
-            (
-                advance_year_system,
-                process_convert_actions_system,
-                process_build_actions_system,
-            )
-                .run_if(in_state(AppState::Playing)),
-        );
-
-        // Global observers
-        app.add_observer(on_mesh_click);
-        app.add_observer(on_mesh_over);
-        app.add_observer(on_mesh_out);
 
         app.add_systems(Update, toggle_render_mode);
         app.add_systems(OnEnter(RenderMode::Mode2D), switch_to_2d);
@@ -299,37 +326,54 @@ fn setup_tile_source(
             if crate::RUN_LOCAL {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    match MbtilesTileSource::open(&path).await {
-                        Ok(src) => {
-                            let _ = tx.send(ArcTileSource::new(src));
-                        }
-                        Err(e) => error!("Failed to open local mbtiles '{}': {}", path, e),
-                    }
+                    let res = MbtilesTileSource::open(&path)
+                        .await
+                        .map(ArcTileSource::new)
+                        .map_err(|e| format!("Failed to open local mbtiles '{}': {}", path, e));
+                    let _ = tx.send(res);
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    error!("Local MBTiles loading is not supported on WASM");
+                    let _ = tx.send(Err(
+                        "Local MBTiles loading is not supported on WASM".to_owned(),
+                    ));
                 }
             } else {
-                match PmTilesTileSource::new(url).await {
-                    Ok(src) => {
-                        let _ = tx.send(ArcTileSource::new(src));
-                    }
-                    Err(e) => error!("Failed to initialize PMTiles source: {e}"),
-                }
+                let res = PmTilesTileSource::new(url)
+                    .await
+                    .map(ArcTileSource::new)
+                    .map_err(|e| format!("Failed to initialize PMTiles source: {e}"));
+                let _ = tx.send(res);
             }
         },
         Some(&handle),
     );
 }
 
-fn poll_tile_source_load(mut commands: Commands, mut receiver: Option<ResMut<TileSourceReceiver>>) {
+fn poll_tile_source_load(
+    mut commands: Commands,
+    mut receiver: Option<ResMut<TileSourceReceiver>>,
+    mut stream_dirty: ResMut<TileStreamDirty>,
+) {
     let Some(ref mut rx) = receiver else {
         return;
     };
-    if let Ok(source) = rx.0.try_recv() {
-        commands.insert_resource(source);
-        commands.remove_resource::<TileSourceReceiver>();
+    use tokio::sync::oneshot::error::TryRecvError;
+    match rx.0.try_recv() {
+        Ok(Ok(source)) => {
+            commands.insert_resource(source);
+            commands.remove_resource::<TileSourceReceiver>();
+            stream_dirty.0 = true;
+        }
+        Ok(Err(e)) => {
+            error!("{e}");
+            commands.remove_resource::<TileSourceReceiver>();
+        }
+        Err(TryRecvError::Empty) => {}
+        Err(e) => {
+            error!("Tile source channel closed: {e}");
+            commands.remove_resource::<TileSourceReceiver>();
+        }
     }
 }
 
@@ -356,17 +400,21 @@ fn setup_renderer_registry(mut registry: ResMut<RendererRegistry>) {
     );
 }
 
-// Updates the top-center toggle button appearance to reflect the current RenderMode.
+// Updates the top-center toggle button appearance only when RenderMode changes or knob spawns.
 fn update_toggle_button_system(
     state: Res<State<RenderMode>>,
     track_q: Query<Entity, With<ToggleTrack>>,
+    added_knobs: Query<(), Added<ToggleKnob>>,
     mut knob_q: Query<&mut Node, With<ToggleKnob>>,
 ) {
-    let is_2d = matches!(state.get(), RenderMode::Mode2D);
+    if !state.is_changed() && added_knobs.is_empty() {
+        return;
+    }
     if track_q.is_empty() {
         return;
     }
 
+    let is_2d = matches!(state.get(), RenderMode::Mode2D);
     for mut node in &mut knob_q {
         node.position_type = PositionType::Absolute;
         node.top = Val::Px(3.0);
@@ -382,8 +430,12 @@ fn update_toggle_button_system(
 
 fn update_lod_toggle_button_system(
     lod: Res<LodOptimizationEnabled>,
+    added_fills: Query<(), Added<LodToggleFill>>,
     mut fill_q: Query<&mut BackgroundColor, With<LodToggleFill>>,
 ) {
+    if !lod.is_changed() && added_fills.is_empty() {
+        return;
+    }
     let enabled = lod.0;
     for mut fill in &mut fill_q {
         fill.0 = if enabled {
@@ -448,12 +500,34 @@ fn toggle_render_mode(
     }
 }
 
+fn reset_tiles_for_mode_switch(
+    commands: &mut Commands,
+    lru: &mut TileLruCache,
+    spatial_grid: &mut BuildingSpatialGrid,
+    hover: &mut HoverState,
+    drag: &mut DragState,
+    stream_dirty: &mut TileStreamDirty,
+) {
+    for (_, root) in lru.clear_for_mode_switch() {
+        commands.entity(root).despawn();
+    }
+    spatial_grid.clear();
+    hover.hovered_bin = None;
+    drag.start = None;
+    drag.current = None;
+    drag.preview_bins.clear();
+    stream_dirty.0 = true;
+}
+
 fn switch_to_2d(
     camera3d_q: Query<Entity, With<MapCamera3d>>,
     mut commands: Commands,
-    mut unload_ev: MessageWriter<UnloadTileEvent>,
-    lru: Res<TileLruCache>,
-    state: Res<crate::streaming::CameraState>,
+    mut lru: ResMut<TileLruCache>,
+    mut spatial_grid: ResMut<BuildingSpatialGrid>,
+    mut hover: ResMut<HoverState>,
+    mut drag: ResMut<DragState>,
+    mut stream_dirty: ResMut<TileStreamDirty>,
+    state: Res<CameraState>,
 ) {
     for e in &camera3d_q {
         commands.entity(e).despawn();
@@ -465,36 +539,48 @@ fn switch_to_2d(
             .with_rotation(Quat::from_rotation_z(state.angle_2d)),
         MapCamera2d,
     ));
-    for coord in lru.roots.keys() {
-        unload_ev.write(UnloadTileEvent { coord: *coord });
-    }
+    reset_tiles_for_mode_switch(
+        &mut commands,
+        &mut lru,
+        &mut spatial_grid,
+        &mut hover,
+        &mut drag,
+        &mut stream_dirty,
+    );
 }
 
 fn switch_to_3d(
     camera2d_q: Query<Entity, With<MapCamera2d>>,
     mut commands: Commands,
-    mut unload_ev: MessageWriter<UnloadTileEvent>,
-    lru: Res<TileLruCache>,
-    state: Res<crate::streaming::CameraState>,
+    mut lru: ResMut<TileLruCache>,
+    mut spatial_grid: ResMut<BuildingSpatialGrid>,
+    mut hover: ResMut<HoverState>,
+    mut drag: ResMut<DragState>,
+    mut stream_dirty: ResMut<TileStreamDirty>,
+    state: Res<CameraState>,
 ) {
     for e in &camera2d_q {
         commands.entity(e).despawn();
     }
 
-    let offset = Vec3::new(0.0, 180.0, 120.0);
+    let offset = if state.orbit_offset_3d.length_squared() > 1.0 {
+        state.orbit_offset_3d
+    } else {
+        Vec3::new(0.0, 180.0, 120.0)
+    };
     commands.spawn((
         Camera3d::default(),
         Transform::from_translation(state.target + offset).looking_at(state.target, Vec3::Y),
-        AmbientLight {
-            color: Color::WHITE,
-            brightness: 200.0,
-            ..default()
-        },
         MapCamera3d,
     ));
-    for coord in lru.roots.keys() {
-        unload_ev.write(UnloadTileEvent { coord: *coord });
-    }
+    reset_tiles_for_mode_switch(
+        &mut commands,
+        &mut lru,
+        &mut spatial_grid,
+        &mut hover,
+        &mut drag,
+        &mut stream_dirty,
+    );
 }
 
 fn setup_mobile_ui_scale(mut ui_scale: ResMut<UiScale>) {

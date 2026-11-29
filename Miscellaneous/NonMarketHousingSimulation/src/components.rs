@@ -1,4 +1,4 @@
-//! Bevy ECS components used throughout the map and simulation plugin.
+//! Bevy ECS components and shared lot/tile data types.
 
 use bevy::prelude::*;
 
@@ -35,38 +35,9 @@ pub struct MapCamera3d;
 #[derive(Component, Debug, Default)]
 pub struct MapCamera2d;
 
-#[derive(Component, Debug, Clone)]
-pub struct BuildingAabb2D {
-    pub min: Vec2,
-    pub max: Vec2,
-}
-
 #[derive(Component, Debug, Clone, Reflect)]
 #[reflect(Component)]
 pub struct MapLayer(pub String);
-
-// Interaction
-
-#[derive(Component, Debug, Clone)]
-pub struct Selectable {
-    pub tile_coord: TileCoord,
-    pub layer: String,
-    pub feature_id: Option<u64>,
-}
-
-#[derive(Component, Debug, Default)]
-pub struct Selected;
-
-#[derive(Component, Debug, Default)]
-pub struct Hovered;
-
-/// Saves the base 3D material to dynamically overlay Selection or Hover graphics
-#[derive(Component, Debug, Clone)]
-pub struct BaseMaterial3d(pub Handle<StandardMaterial>);
-
-/// Saves the base 2D material to dynamically overlay Selection or Hover graphics
-#[derive(Component, Debug, Clone)]
-pub struct BaseMaterial2d(pub Handle<ColorMaterial>);
 
 // Ownership tier
 
@@ -113,9 +84,11 @@ impl OwnershipTier {
     pub fn as_u8(self) -> u8 {
         self as u8
     }
+
     pub fn is_non_market(self) -> bool {
         !matches!(self, Self::Market | Self::Parking)
     }
+
     pub fn is_parking(self) -> bool {
         matches!(self, Self::Parking)
     }
@@ -123,9 +96,10 @@ impl OwnershipTier {
 
 // Lot data
 
-/// Per-building property data attached to proxy entities.
-/// Mirrors the 92-byte binary record from `build_lot_lookup.py`.
-#[derive(Component, Clone, Debug)]
+/// Per-building property data loaded from `lot_lookup.bin.gz`.
+/// Mirrors the 92-byte binary record from `build_lot_lookup.py` with inline
+/// UTF-8 owner storage so records are `Copy` with zero heap allocations.
+#[derive(Clone, Copy, Debug)]
 pub struct LotData {
     pub bin: u32,
     pub bbl: u64,
@@ -139,13 +113,19 @@ pub struct LotData {
     /// Total number of units including residential and commercial or other.
     pub units_total: u16,
     pub num_floors: u8,
-    // pub landuse:     u8,    // DCP land-use code, unused.
     pub bldg_class: [u8; 2],
     pub ownership: OwnershipTier,
-    pub owner: String,
+    pub owner: [u8; 48],
+    pub owner_len: u8,
 }
 
 impl LotData {
+    /// Owner name as a UTF-8 string slice.
+    pub fn owner_str(&self) -> &str {
+        let len = (self.owner_len as usize).min(self.owner.len());
+        std::str::from_utf8(&self.owner[..len]).unwrap_or("")
+    }
+
     /// Estimated market value in dollars from assessed value + building class.
     /// Uses NYC property-tax class ratios.
     pub fn estimated_market_value(&self) -> u64 {
@@ -197,24 +177,9 @@ impl LotData {
     }
 }
 
-// Simulation components
-
-/// Added when the player converts a building to non-market housing.
-#[derive(Component, Debug, Clone)]
-pub struct PlayerConverted {}
-
-/// Added to a parking-lot proxy when the player builds housing.
-#[derive(Component, Debug, Clone)]
+/// Active construction project stored per BIN in `LotDatabase`.
+#[derive(Debug, Clone, Copy)]
 pub struct ConstructionSite {
     pub units_planned: u16,
     pub complete_at_year: u32,
 }
-
-/// Marker on per-building proxy entities which are invisible picking cuboids.
-/// Distinguishes them from the merged visual tile-layer meshes.
-#[derive(Component, Debug, Default)]
-pub struct BuildingProxyMarker;
-
-/// The local offset of the building's center relative to the tile origin.
-#[derive(Component, Debug, Clone)]
-pub struct BuildingCenter(pub Vec3);

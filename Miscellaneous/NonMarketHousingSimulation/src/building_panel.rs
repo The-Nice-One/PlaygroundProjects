@@ -4,12 +4,13 @@ use bevy::prelude::*;
 use bevy::ui_widgets::{Activate, Button};
 
 use crate::building_colors::{tier_label, tier_ui_color};
-use crate::components::{ConstructionSite, LotData, OwnershipTier, PlayerConverted};
+use crate::components::{ConstructionSite, LotData, OwnershipTier};
 use crate::events::{
     BuildOnLotAction, ConvertBuildingAction, SelectionClearedEvent, ShowBuildingPanel,
     ToggleSelectionModeEvent,
 };
 use crate::interaction::{SelectionBoxUi, SelectionMode};
+use crate::lot_database::LotDatabase;
 use crate::plugin::{LodOptimizationEnabled, RenderMode};
 use crate::sim_budget::{HousingStats, SimulationBudget};
 
@@ -29,32 +30,25 @@ pub struct ControlsHudRoot;
 pub struct LegendRoot;
 #[derive(Component)]
 pub struct ConvertButton {
-    pub entity: Entity,
     pub bin: u32,
 }
 #[derive(Component)]
 pub struct BuildButton {
-    pub entity: Entity,
     pub bin: u32,
 }
-#[derive(Component)]
-pub struct HudYearText;
-#[derive(Component)]
-pub struct HudBudgetText;
-#[derive(Component)]
-pub struct HudHousingText;
-#[derive(Component)]
-pub struct HudConvertedText;
-#[derive(Component)]
-pub struct HudBuiltText;
-#[derive(Component)]
-pub struct HudMaintenanceText;
-#[derive(Component)]
-pub struct HudShortageText;
-#[derive(Component)]
-pub struct HudHappinessText;
-#[derive(Component)]
-pub struct MassModeText;
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudField {
+    Year,
+    Budget,
+    Housing,
+    Converted,
+    Built,
+    Maintenance,
+    Shortage,
+    Happiness,
+    MassMode,
+}
 
 // UI markers for the render-mode toggle and view-source banner
 #[derive(Component)]
@@ -78,11 +72,7 @@ pub struct ViewSourceButton;
 
 pub fn update_building_panel_system(
     mut events: MessageReader<ShowBuildingPanel>,
-    lot_query: Query<(
-        &LotData,
-        Option<&PlayerConverted>,
-        Option<&ConstructionSite>,
-    )>,
+    lot_db: Res<LotDatabase>,
     panel_query: Query<Entity, With<BuildingPanelRoot>>,
     budget: Res<SimulationBudget>,
     mut commands: Commands,
@@ -91,10 +81,14 @@ pub fn update_building_panel_system(
         for e in &panel_query {
             commands.entity(e).despawn();
         }
-        let Ok((lot, converted, site)) = lot_query.get(ev.entity) else {
+        let Some(lot) = lot_db.get(ev.bin) else {
             continue;
         };
-        spawn_panel(&mut commands, lot, converted, site, &budget, ev.entity);
+        let eff_tier = lot_db
+            .effective_ownership(ev.bin)
+            .unwrap_or(lot.ownership);
+        let site = lot_db.constructions.get(&ev.bin);
+        spawn_panel(&mut commands, lot, eff_tier, site, &budget);
     }
 }
 
@@ -360,11 +354,10 @@ pub fn spawn_hud(
             HousingHudRoot,
         ))
         .with_children(|p| {
-            hud_label(p, "Year", HudYearText, "2026");
-            hud_label(p, "Budget", HudBudgetText, "$500 M");
-            hud_label(p, "Non-market", HudHousingText, "—");
+            hud_label(p, "Year", HudField::Year, "2026");
+            hud_label(p, "Budget", HudField::Budget, "$500 M");
+            hud_label(p, "Non-market", HudField::Housing, "—");
 
-            // Mass selection toggle button
             p.spawn((
                 Button,
                 Node {
@@ -383,7 +376,7 @@ pub fn spawn_hud(
                         ..default()
                     },
                     TextColor(Color::WHITE),
-                    MassModeText,
+                    HudField::MassMode,
                 ));
             });
         });
@@ -406,11 +399,11 @@ pub fn spawn_hud(
             StatsHudRoot,
         ))
         .with_children(|p| {
-            hud_label(p, "Converted", HudConvertedText, "0");
-            hud_label(p, "New Built", HudBuiltText, "0");
-            hud_label(p, "Maintenance", HudMaintenanceText, "$0/yr");
-            hud_label(p, "Shortage", HudShortageText, "350 K");
-            hud_label(p, "Happiness", HudHappinessText, "50%");
+            hud_label(p, "Converted", HudField::Converted, "0");
+            hud_label(p, "New Built", HudField::Built, "0");
+            hud_label(p, "Maintenance", HudField::Maintenance, "$0/yr");
+            hud_label(p, "Shortage", HudField::Shortage, "350 K");
+            hud_label(p, "Happiness", HudField::Happiness, "50%");
         });
 
     // Legend in bottom left corner
@@ -444,131 +437,50 @@ pub fn spawn_hud(
                 },
             ));
 
-            // Standard tiers
             for tier in 0..=5 {
                 legend_row(lp, tier_label(tier), tier_ui_color(tier));
             }
             divider(lp);
-            // Simulation states
             legend_row(lp, "Player Converted", Color::srgb(0.10, 0.88, 0.82));
             legend_row(lp, "Under Construction", Color::srgb(0.95, 0.55, 0.10));
         });
 }
 
+/// Updates HUD text labels only when simulation resources or selection mode change,
+/// avoiding per-frame String allocations and Bevy UI text layout dirtying.
 pub fn update_hud_system(
     budget: Res<SimulationBudget>,
     stats: Res<HousingStats>,
     mode: Res<SelectionMode>,
-    mut year_q: Query<&mut Text, With<HudYearText>>,
-    mut budget_q: Query<&mut Text, (With<HudBudgetText>, Without<HudYearText>)>,
-    mut housing_q: Query<
-        &mut Text,
-        (
-            With<HudHousingText>,
-            Without<HudYearText>,
-            Without<HudBudgetText>,
-        ),
-    >,
-    mut mode_q: Query<
-        &mut Text,
-        (
-            With<MassModeText>,
-            Without<HudYearText>,
-            Without<HudBudgetText>,
-            Without<HudHousingText>,
-        ),
-    >,
-    mut conv_q: Query<
-        &mut Text,
-        (
-            With<HudConvertedText>,
-            Without<HudYearText>,
-            Without<HudBudgetText>,
-            Without<HudHousingText>,
-            Without<MassModeText>,
-        ),
-    >,
-    mut built_q: Query<
-        &mut Text,
-        (
-            With<HudBuiltText>,
-            Without<HudYearText>,
-            Without<HudBudgetText>,
-            Without<HudHousingText>,
-            Without<MassModeText>,
-            Without<HudConvertedText>,
-        ),
-    >,
-    mut maint_q: Query<
-        &mut Text,
-        (
-            With<HudMaintenanceText>,
-            Without<HudYearText>,
-            Without<HudBudgetText>,
-            Without<HudHousingText>,
-            Without<MassModeText>,
-            Without<HudConvertedText>,
-            Without<HudBuiltText>,
-        ),
-    >,
-    mut short_q: Query<
-        &mut Text,
-        (
-            With<HudShortageText>,
-            Without<HudYearText>,
-            Without<HudBudgetText>,
-            Without<HudHousingText>,
-            Without<MassModeText>,
-            Without<HudConvertedText>,
-            Without<HudBuiltText>,
-            Without<HudMaintenanceText>,
-        ),
-    >,
-    mut happy_q: Query<
-        &mut Text,
-        (
-            With<HudHappinessText>,
-            Without<HudYearText>,
-            Without<HudBudgetText>,
-            Without<HudHousingText>,
-            Without<MassModeText>,
-            Without<HudConvertedText>,
-            Without<HudBuiltText>,
-            Without<HudMaintenanceText>,
-            Without<HudShortageText>,
-        ),
-    >,
+    added_hud: Query<(), Added<HudField>>,
+    mut hud_q: Query<(&mut Text, &HudField)>,
 ) {
-    for mut t in &mut year_q {
-        t.0 = format!("{}", budget.game_year);
+    if !budget.is_changed()
+        && !stats.is_changed()
+        && !mode.is_changed()
+        && added_hud.is_empty()
+    {
+        return;
     }
-    for mut t in &mut budget_q {
-        t.0 = fmt_dollars(budget.available);
-    }
-    for mut t in &mut housing_q {
-        t.0 = format!(
-            "{} ({:.1}%)",
-            fmt_large(stats.total_nonmarket()),
-            stats.nonmarket_pct()
-        );
-    }
-    for mut t in &mut conv_q {
-        t.0 = fmt_large(stats.converted_units);
-    }
-    for mut t in &mut built_q {
-        t.0 = fmt_large(stats.built_units);
-    }
-    for mut t in &mut maint_q {
-        t.0 = format!("{}/yr", fmt_dollars(budget.annual_costs));
-    }
-    for mut t in &mut short_q {
-        t.0 = fmt_large(stats.current_shortage as u32);
-    }
-    for mut t in &mut happy_q {
-        t.0 = format!("{:.0}%", stats.happiness());
-    }
-    for mut t in &mut mode_q {
-        t.0 = mode_label(*mode).to_string();
+
+    for (mut t, field) in &mut hud_q {
+        match field {
+            HudField::Year => t.0 = format!("{}", budget.game_year),
+            HudField::Budget => t.0 = fmt_dollars(budget.available),
+            HudField::Housing => {
+                t.0 = format!(
+                    "{} ({:.1}%)",
+                    fmt_large(stats.total_nonmarket()),
+                    stats.nonmarket_pct()
+                );
+            }
+            HudField::Converted => t.0 = fmt_large(stats.converted_units),
+            HudField::Built => t.0 = fmt_large(stats.built_units),
+            HudField::Maintenance => t.0 = format!("{}/yr", fmt_dollars(budget.annual_costs)),
+            HudField::Shortage => t.0 = fmt_large(stats.current_shortage.max(0) as u32),
+            HudField::Happiness => t.0 = format!("{:.0}%", stats.happiness()),
+            HudField::MassMode => t.0 = mode_label(*mode).to_string(),
+        }
     }
 }
 
@@ -584,17 +496,14 @@ fn mode_label(mode: SelectionMode) -> &'static str {
 fn spawn_panel(
     commands: &mut Commands,
     lot: &LotData,
-    converted: Option<&PlayerConverted>,
+    eff_tier: OwnershipTier,
     site: Option<&ConstructionSite>,
     budget: &SimulationBudget,
-    entity: Entity,
 ) {
-    let tier = lot.ownership.as_u8();
-    let can_conv = matches!(lot.ownership, OwnershipTier::Market)
-        && lot.units_res > 0
-        && converted.is_none()
-        && site.is_none();
-    let can_build = lot.ownership.is_parking() && converted.is_none() && site.is_none();
+    let is_converted = eff_tier == OwnershipTier::Converted;
+    let can_conv =
+        eff_tier == OwnershipTier::Market && lot.units_res > 0 && site.is_none();
+    let can_build = eff_tier.is_parking() && site.is_none();
 
     let cost = if can_conv {
         lot.conversion_one_time_cost()
@@ -622,13 +531,12 @@ fn spawn_panel(
             BuildingPanelRoot,
         ))
         .with_children(|p| {
-            let badge_color = if converted.is_some() || site.is_some() {
+            let badge_color = if is_converted || site.is_some() {
                 Color::srgb(0.10, 0.88, 0.82)
             } else {
-                tier_ui_color(tier)
+                tier_ui_color(eff_tier.as_u8())
             };
 
-            // Owner name and color indicator header.
             p.spawn(Node {
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
@@ -638,7 +546,7 @@ fn spawn_panel(
             })
             .with_children(|hp| {
                 hp.spawn((
-                    Text::new(lot.owner.as_str()),
+                    Text::new(lot.owner_str()),
                     TextFont {
                         font_size: FontSize::Px(14.0),
                         ..default()
@@ -659,7 +567,6 @@ fn spawn_panel(
 
             divider(p);
 
-            // Building details
             stat_row(
                 p,
                 "Units (residential / total)",
@@ -673,7 +580,6 @@ fn spawn_panel(
 
             divider(p);
 
-            // Financial data
             stat_row(
                 p,
                 "Estimated Market Value",
@@ -690,14 +596,12 @@ fn spawn_panel(
 
             divider(p);
 
-            // Lot and zoning details
             stat_row(p, "Lot Area", &format!("{} sq ft", fmt_large(lot.lot_area)));
-            if lot.ownership.is_parking() {
+            if eff_tier.is_parking() {
                 stat_row(p, "Buildable Units", &lot.buildable_units().to_string());
             }
             stat_row(p, "BBL / BIN", &format!("{} / {}", lot.bbl, lot.bin));
 
-            // Action area
             if can_conv || can_build {
                 divider(p);
 
@@ -772,10 +676,10 @@ fn spawn_panel(
 
                 if affordable {
                     if can_conv {
-                        btn.insert(ConvertButton { entity, bin });
+                        btn.insert(ConvertButton { bin });
                         btn.observe(on_convert_clicked);
                     } else {
-                        btn.insert(BuildButton { entity, bin });
+                        btn.insert(BuildButton { bin });
                         btn.observe(on_build_clicked);
                     }
                 }
@@ -790,7 +694,7 @@ fn spawn_panel(
                         TextColor(Color::WHITE),
                     ));
                 });
-            } else if converted.is_some() {
+            } else if is_converted {
                 divider(p);
                 p.spawn((
                     Text::new("Already non-market housing."),
@@ -839,7 +743,11 @@ fn on_toggle_lod_clicked(_activate: On<Activate>, mut lod: ResMut<LodOptimizatio
 }
 
 fn on_view_source_clicked(_activate: On<Activate>) {
-    webbrowser::open("https://github.com/The-Nice-One/PlaygroundProjects/tree/main/Miscellaneous/NonMarketHousingSimulation").unwrap();
+    if let Err(e) = webbrowser::open(
+        "https://github.com/The-Nice-One/PlaygroundProjects/tree/main/Miscellaneous/NonMarketHousingSimulation",
+    ) {
+        warn!("Failed to open source URL: {e}");
+    }
 }
 
 fn on_convert_clicked(
@@ -848,10 +756,7 @@ fn on_convert_clicked(
     mut writer: MessageWriter<ConvertBuildingAction>,
 ) {
     if let Ok(btn) = btns.get(activate.entity) {
-        writer.write(ConvertBuildingAction {
-            entity: btn.entity,
-            bin: btn.bin,
-        });
+        writer.write(ConvertBuildingAction { bin: btn.bin });
     }
 }
 
@@ -861,10 +766,7 @@ fn on_build_clicked(
     mut writer: MessageWriter<BuildOnLotAction>,
 ) {
     if let Ok(btn) = btns.get(activate.entity) {
-        writer.write(BuildOnLotAction {
-            entity: btn.entity,
-            bin: btn.bin,
-        });
+        writer.write(BuildOnLotAction { bin: btn.bin });
     }
 }
 
@@ -878,7 +780,6 @@ fn legend_row(p: &mut ChildSpawnerCommands, label: &str, color: Color) {
         ..default()
     })
     .with_children(|row| {
-        // Color icon
         row.spawn((
             Node {
                 width: Val::Px(12.0),
@@ -935,7 +836,7 @@ fn divider(p: &mut ChildSpawnerCommands) {
     });
 }
 
-fn hud_label<T: Component>(p: &mut ChildSpawnerCommands, header: &str, marker: T, initial: &str) {
+fn hud_label(p: &mut ChildSpawnerCommands, header: &str, field: HudField, initial: &str) {
     p.spawn(Node {
         flex_direction: FlexDirection::Column,
         align_items: AlignItems::Start,
@@ -957,14 +858,14 @@ fn hud_label<T: Component>(p: &mut ChildSpawnerCommands, header: &str, marker: T
                 ..default()
             },
             TextColor(Color::WHITE),
-            marker,
+            field,
         ));
     });
 }
 
 // Formatters
 
-fn fmt_dollars(v: i64) -> String {
+pub fn fmt_dollars(v: i64) -> String {
     if v.abs() >= 1_000_000_000 {
         format!("${:.1} B", v as f64 / 1e9)
     } else if v.abs() >= 1_000_000 {
@@ -976,7 +877,7 @@ fn fmt_dollars(v: i64) -> String {
     }
 }
 
-fn fmt_large(v: u32) -> String {
+pub fn fmt_large(v: u32) -> String {
     if v >= 1_000_000 {
         format!("{:.1} M", v as f64 / 1e6)
     } else if v >= 1_000 {

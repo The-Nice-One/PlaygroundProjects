@@ -1,7 +1,19 @@
 //! Geometry to CPU mesh data conversion (triangulation and wall extrusion).
 
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{AttributeQuantization, Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use geo_types::{Coord, Geometry, LineString, MultiPolygon, Polygon};
+
+// Reusable scratch buffer
+
+/// Reusable scratch allocations for `earcutr` triangulation across all features
+/// in a tile, avoiding per-polygon `Vec` heap allocations.
+#[derive(Debug, Default)]
+pub struct EarcutScratch {
+    pub flat: Vec<f64>,
+    pub hole_indices: Vec<usize>,
+}
 
 // Raw mesh data
 
@@ -18,32 +30,23 @@ impl MeshData {
         self.indices.is_empty()
     }
 
-    pub fn merge(&mut self, other: MeshData) {
-        if other.is_empty() {
-            return;
-        }
-        let offset = self.positions.len() as u32;
-        self.positions.extend(other.positions);
-        self.normals.extend(other.normals);
-        self.colors.extend(other.colors);
-        self.indices
-            .extend(other.indices.iter().map(|i| i + offset));
-    }
-
-    pub fn into_bevy_mesh(self) -> Mesh {
-        use bevy::asset::RenderAssetUsages;
-        use bevy::mesh::{Indices, PrimitiveTopology};
-
-        let mut mesh = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::RENDER_WORLD,
-        );
+    pub fn into_bevy_mesh(
+        self,
+        include_colors: bool,
+        usages: RenderAssetUsages,
+        quantize_colors: bool,
+    ) -> Mesh {
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, usages);
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals);
-        if !self.colors.is_empty() {
+        if include_colors && !self.colors.is_empty() {
             mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
+            if quantize_colors {
+                let _ = mesh.quantize_colors(AttributeQuantization::Unorm8);
+            }
         }
         mesh.insert_indices(Indices::U32(self.indices));
+        mesh.compress_indices();
         mesh
     }
 }
@@ -64,109 +67,95 @@ pub fn mvt_to_xy(x: f32, y: f32, scale: f32) -> (f32, f32) {
 
 // Main geometry dispatch
 
-pub fn geometry_to_mesh(
+/// Appends 3D geometry directly into `out`. Returns `true` if any triangles were added.
+pub fn append_geometry_to_mesh(
     geom: &Geometry<f32>,
     scale: f32,
     base_height: f32,
     extrude_top: Option<f32>,
     line_width: f32,
     color: [f32; 4],
-    point_out: &mut Vec<[f32; 3]>,
-) -> Option<MeshData> {
+    scratch: &mut EarcutScratch,
+    out: &mut MeshData,
+) -> bool {
+    let before = out.indices.len();
     match geom {
-        Geometry::Point(p) => {
-            let (x, z) = mvt_to_xz(p.x(), p.y(), scale);
-            point_out.push([x, base_height, z]);
-            None
-        }
-        Geometry::MultiPoint(mp) => {
-            for p in &mp.0 {
-                let (x, z) = mvt_to_xz(p.x(), p.y(), scale);
-                point_out.push([x, base_height, z]);
-            }
-            None
-        }
-        Geometry::LineString(ls) => Some(build_line(ls, scale, base_height, line_width, color)),
+        Geometry::LineString(ls) => append_line(ls, scale, base_height, line_width, color, out),
         Geometry::MultiLineString(mls) => {
-            let mut out = MeshData::default();
             for ls in &mls.0 {
-                out.merge(build_line(ls, scale, base_height, line_width, color));
+                append_line(ls, scale, base_height, line_width, color, out);
             }
-            Some(out).filter(|m| !m.is_empty())
         }
         Geometry::Polygon(poly) => {
-            let m = if let Some(top) = extrude_top {
-                build_extruded_polygon(poly, scale, base_height, top, color)
+            if let Some(top) = extrude_top {
+                append_extruded_polygon(poly, scale, base_height, top, color, scratch, out);
             } else {
-                build_flat_polygon(poly, scale, base_height, color)
-            };
-            Some(m).filter(|m| !m.is_empty())
+                append_flat_polygon(poly, scale, base_height, color, scratch, out);
+            }
         }
         Geometry::MultiPolygon(mp) => {
-            let m = if let Some(top) = extrude_top {
-                build_extruded_multipolygon(mp, scale, base_height, top, color)
+            if let Some(top) = extrude_top {
+                append_extruded_multipolygon(mp, scale, base_height, top, color, scratch, out);
             } else {
-                build_flat_multipolygon(mp, scale, base_height, color)
-            };
-            Some(m).filter(|m| !m.is_empty())
+                append_flat_multipolygon(mp, scale, base_height, color, scratch, out);
+            }
         }
-        _ => None,
+        _ => {}
     }
+    out.indices.len() > before
 }
 
-pub fn geometry_to_mesh_2d(
+/// Appends 2D geometry directly into `out`. Returns `true` if any triangles were added.
+pub fn append_geometry_to_mesh_2d(
     geom: &Geometry<f32>,
     scale: f32,
     z_depth: f32,
     line_width: f32,
     color: [f32; 4],
-    point_out: &mut Vec<[f32; 3]>,
-) -> Option<MeshData> {
+    scratch: &mut EarcutScratch,
+    out: &mut MeshData,
+) -> bool {
+    let before = out.indices.len();
     match geom {
-        Geometry::Point(p) => {
-            let (x, y) = mvt_to_xy(p.x(), p.y(), scale);
-            point_out.push([x, y, z_depth]);
-            None
-        }
-        Geometry::MultiPoint(mp) => {
-            for p in &mp.0 {
-                let (x, y) = mvt_to_xy(p.x(), p.y(), scale);
-                point_out.push([x, y, z_depth]);
-            }
-            None
-        }
-        Geometry::LineString(ls) => Some(build_line_2d(ls, scale, z_depth, line_width, color)),
+        Geometry::LineString(ls) => append_line_2d(ls, scale, z_depth, line_width, color, out),
         Geometry::MultiLineString(mls) => {
-            let mut out = MeshData::default();
             for ls in &mls.0 {
-                out.merge(build_line_2d(ls, scale, z_depth, line_width, color));
+                append_line_2d(ls, scale, z_depth, line_width, color, out);
             }
-            Some(out).filter(|m| !m.is_empty())
         }
-        Geometry::Polygon(poly) => Some(build_flat_polygon_2d(poly, scale, z_depth, color)),
-        Geometry::MultiPolygon(mp) => Some(build_flat_multipolygon_2d(mp, scale, z_depth, color)),
-        _ => None,
+        Geometry::Polygon(poly) => {
+            append_flat_polygon_2d(poly, scale, z_depth, color, scratch, out);
+        }
+        Geometry::MultiPolygon(mp) => {
+            append_flat_multipolygon_2d(mp, scale, z_depth, color, scratch, out);
+        }
+        _ => {}
     }
+    out.indices.len() > before
 }
 
-// Line, technically a quad
+// Lines (extruded quads)
 
-pub fn build_line(
+pub fn append_line(
     ls: &LineString<f32>,
     scale: f32,
     height: f32,
     width: f32,
     color: [f32; 4],
-) -> MeshData {
+    out: &mut MeshData,
+) {
     let coords = &ls.0;
     if coords.len() < 2 {
-        return MeshData::default();
+        return;
     }
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut colors = Vec::new();
-    let mut indices = Vec::new();
+    let segs = coords.len() - 1;
+    out.positions.reserve(segs * 4);
+    out.normals.reserve(segs * 4);
+    out.colors.reserve(segs * 4);
+    out.indices.reserve(segs * 6);
+
     let up = [0.0f32, 1.0, 0.0];
+    let half_w = width * 0.5;
     for window in coords.windows(2) {
         let (ax, az) = mvt_to_xz(window[0].x, window[0].y, scale);
         let (bx, bz) = mvt_to_xz(window[1].x, window[1].y, scale);
@@ -176,67 +165,42 @@ pub fn build_line(
         if len < 1e-6 {
             continue;
         }
-        let px = (-dz / len) * width * 0.5;
-        let pz = (dx / len) * width * 0.5;
-        let base = positions.len() as u32;
-        positions.extend_from_slice(&[
+        let px = (-dz / len) * half_w;
+        let pz = (dx / len) * half_w;
+        let base = out.positions.len() as u32;
+        out.positions.extend_from_slice(&[
             [ax - px, height, az - pz],
             [ax + px, height, az + pz],
             [bx + px, height, bz + pz],
             [bx - px, height, bz - pz],
         ]);
-        for _ in 0..4 {
-            normals.push(up);
-            colors.push(color);
-        }
-        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-    MeshData {
-        positions,
-        normals,
-        colors,
-        indices,
+        out.normals.extend_from_slice(&[up; 4]);
+        out.colors.extend_from_slice(&[color; 4]);
+        out.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 }
 
-pub fn build_flat_polygon(
-    poly: &Polygon<f32>,
-    scale: f32,
-    height: f32,
-    color: [f32; 4],
-) -> MeshData {
-    triangulate_ring(poly, scale, height, [0.0, 1.0, 0.0], color)
-}
-
-pub fn build_flat_multipolygon(
-    mp: &MultiPolygon<f32>,
-    scale: f32,
-    height: f32,
-    color: [f32; 4],
-) -> MeshData {
-    let mut out = MeshData::default();
-    for poly in &mp.0 {
-        out.merge(build_flat_polygon(poly, scale, height, color));
-    }
-    out
-}
-
-pub fn build_line_2d(
+pub fn append_line_2d(
     ls: &LineString<f32>,
     scale: f32,
     z_depth: f32,
     width: f32,
     color: [f32; 4],
-) -> MeshData {
+    out: &mut MeshData,
+) {
     let coords = &ls.0;
     if coords.len() < 2 {
-        return MeshData::default();
+        return;
     }
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut colors = Vec::new();
-    let mut indices = Vec::new();
+    let segs = coords.len() - 1;
+    out.positions.reserve(segs * 4);
+    out.normals.reserve(segs * 4);
+    out.colors.reserve(segs * 4);
+    out.indices.reserve(segs * 6);
+
     let up = [0.0f32, 0.0, 1.0];
+    let half_w = width * 0.5;
     for window in coords.windows(2) {
         let (ax, ay) = mvt_to_xy(window[0].x, window[0].y, scale);
         let (bx, by) = mvt_to_xy(window[1].x, window[1].y, scale);
@@ -246,201 +210,301 @@ pub fn build_line_2d(
         if len < 1e-6 {
             continue;
         }
-        let px = (-dy / len) * width * 0.5;
-        let py = (dx / len) * width * 0.5;
-        let base = positions.len() as u32;
-        positions.extend_from_slice(&[
+        let px = (-dy / len) * half_w;
+        let py = (dx / len) * half_w;
+        let base = out.positions.len() as u32;
+        out.positions.extend_from_slice(&[
             [ax - px, ay - py, z_depth],
             [ax + px, ay + py, z_depth],
             [bx + px, by + py, z_depth],
             [bx - px, by - py, z_depth],
         ]);
-        for _ in 0..4 {
-            normals.push(up);
-            colors.push(color);
-        }
-        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-    MeshData {
-        positions,
-        normals,
-        colors,
-        indices,
+        out.normals.extend_from_slice(&[up; 4]);
+        out.colors.extend_from_slice(&[color; 4]);
+        // CCW winding in XY when viewed from +Z.
+        out.indices
+            .extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
     }
 }
 
-pub fn build_flat_polygon_2d(
+// Polygons
+
+pub fn append_flat_polygon(
+    poly: &Polygon<f32>,
+    scale: f32,
+    height: f32,
+    color: [f32; 4],
+    scratch: &mut EarcutScratch,
+    out: &mut MeshData,
+) {
+    triangulate_ring(poly, scale, height, [0.0, 1.0, 0.0], color, false, scratch, out);
+}
+
+pub fn append_flat_multipolygon(
+    mp: &MultiPolygon<f32>,
+    scale: f32,
+    height: f32,
+    color: [f32; 4],
+    scratch: &mut EarcutScratch,
+    out: &mut MeshData,
+) {
+    for poly in &mp.0 {
+        append_flat_polygon(poly, scale, height, color, scratch, out);
+    }
+}
+
+pub fn append_flat_polygon_2d(
     poly: &Polygon<f32>,
     scale: f32,
     z_depth: f32,
     color: [f32; 4],
-) -> MeshData {
-    triangulate_ring_2d(poly, scale, z_depth, [0.0, 0.0, 1.0], color)
+    scratch: &mut EarcutScratch,
+    out: &mut MeshData,
+) {
+    triangulate_ring(poly, scale, z_depth, [0.0, 0.0, 1.0], color, true, scratch, out);
 }
 
-pub fn build_flat_multipolygon_2d(
+pub fn append_flat_multipolygon_2d(
     mp: &MultiPolygon<f32>,
     scale: f32,
     z_depth: f32,
     color: [f32; 4],
-) -> MeshData {
-    let mut out = MeshData::default();
+    scratch: &mut EarcutScratch,
+    out: &mut MeshData,
+) {
     for poly in &mp.0 {
-        out.merge(build_flat_polygon_2d(poly, scale, z_depth, color));
+        append_flat_polygon_2d(poly, scale, z_depth, color, scratch, out);
     }
-    out
 }
 
 // Extruded polygon for buildings
 
-pub fn build_extruded_polygon(
+pub fn append_extruded_polygon(
     poly: &Polygon<f32>,
     scale: f32,
     min_h: f32,
     max_h: f32,
     color: [f32; 4],
-) -> MeshData {
-    let mut out = MeshData::default();
-    out.merge(triangulate_ring(poly, scale, max_h, [0.0, 1.0, 0.0], color));
-    let ext: Vec<&Coord<f32>> = poly.exterior().0.iter().collect();
-    out.merge(build_walls(&ext, scale, min_h, max_h, color));
+    scratch: &mut EarcutScratch,
+    out: &mut MeshData,
+) {
+    triangulate_ring(poly, scale, max_h, [0.0, 1.0, 0.0], color, false, scratch, out);
+    append_walls(&poly.exterior().0, scale, min_h, max_h, color, false, out);
     for hole in poly.interiors() {
-        let hc: Vec<&Coord<f32>> = hole.0.iter().collect();
-        out.merge(build_walls(&hc, scale, min_h, max_h, color));
+        append_walls(&hole.0, scale, min_h, max_h, color, true, out);
     }
-    out
 }
 
-pub fn build_extruded_multipolygon(
+pub fn append_extruded_multipolygon(
     mp: &MultiPolygon<f32>,
     scale: f32,
     min_h: f32,
     max_h: f32,
     color: [f32; 4],
-) -> MeshData {
-    let mut out = MeshData::default();
+    scratch: &mut EarcutScratch,
+    out: &mut MeshData,
+) {
     for poly in &mp.0 {
-        out.merge(build_extruded_polygon(poly, scale, min_h, max_h, color));
+        append_extruded_polygon(poly, scale, min_h, max_h, color, scratch, out);
     }
-    out
 }
 
 // Internals
 
+#[inline]
+fn unique_ring_len(coords: &[Coord<f32>]) -> usize {
+    let n = coords.len();
+    if n > 2
+        && (coords[0].x - coords[n - 1].x).abs() < 1e-4
+        && (coords[0].y - coords[n - 1].y).abs() < 1e-4
+    {
+        n - 1
+    } else {
+        n
+    }
+}
+
+#[inline]
+fn cross_2d(a: Coord<f32>, b: Coord<f32>, c: Coord<f32>) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+#[inline]
+fn push_ring_vertex(
+    c: Coord<f32>,
+    scale: f32,
+    plane_val: f32,
+    normal: [f32; 3],
+    color: [f32; 4],
+    is_2d: bool,
+    out: &mut MeshData,
+) {
+    if is_2d {
+        let (wx, wy) = mvt_to_xy(c.x, c.y, scale);
+        out.positions.push([wx, wy, plane_val]);
+    } else {
+        let (wx, wz) = mvt_to_xz(c.x, c.y, scale);
+        out.positions.push([wx, plane_val, wz]);
+    }
+    out.normals.push(normal);
+    out.colors.push(color);
+}
+
 fn triangulate_ring(
     poly: &Polygon<f32>,
     scale: f32,
-    height: f32,
+    plane_val: f32,
     normal: [f32; 3],
     color: [f32; 4],
-) -> MeshData {
-    let mut flat: Vec<f64> = Vec::new();
-    let mut hole_indices: Vec<usize> = Vec::new();
-    for c in &poly.exterior().0 {
-        flat.push(c.x as f64);
-        flat.push(c.y as f64);
+    is_2d: bool,
+    scratch: &mut EarcutScratch,
+    out: &mut MeshData,
+) {
+    let ext = &poly.exterior().0;
+    let ext_len = unique_ring_len(ext);
+    if ext_len < 3 {
+        return;
     }
-    for hole in poly.interiors() {
-        hole_indices.push(flat.len() / 2);
-        for c in &hole.0 {
-            flat.push(c.x as f64);
-            flat.push(c.y as f64);
+
+    // Fast paths for triangles and convex quads without earcutr overhead.
+    if poly.interiors().is_empty() {
+        if ext_len == 3 {
+            let c = cross_2d(ext[0], ext[1], ext[2]);
+            if c.abs() < 1e-7 {
+                return;
+            }
+            let base = out.positions.len() as u32;
+            for pt in &ext[..3] {
+                push_ring_vertex(*pt, scale, plane_val, normal, color, is_2d, out);
+            }
+            if c > 0.0 {
+                out.indices.extend_from_slice(&[base, base + 2, base + 1]);
+            } else {
+                out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            }
+            return;
+        }
+        if ext_len == 4 {
+            let c0 = cross_2d(ext[0], ext[1], ext[2]);
+            let c1 = cross_2d(ext[1], ext[2], ext[3]);
+            let c2 = cross_2d(ext[2], ext[3], ext[0]);
+            let c3 = cross_2d(ext[3], ext[0], ext[1]);
+            let all_pos = c0 > 1e-7 && c1 > 1e-7 && c2 > 1e-7 && c3 > 1e-7;
+            let all_neg = c0 < -1e-7 && c1 < -1e-7 && c2 < -1e-7 && c3 < -1e-7;
+            if all_pos || all_neg {
+                let base = out.positions.len() as u32;
+                for pt in &ext[..4] {
+                    push_ring_vertex(*pt, scale, plane_val, normal, color, is_2d, out);
+                }
+                if all_pos {
+                    out.indices.extend_from_slice(&[
+                        base,
+                        base + 2,
+                        base + 1,
+                        base,
+                        base + 3,
+                        base + 2,
+                    ]);
+                } else {
+                    out.indices.extend_from_slice(&[
+                        base,
+                        base + 1,
+                        base + 2,
+                        base,
+                        base + 2,
+                        base + 3,
+                    ]);
+                }
+                return;
+            }
         }
     }
-    let n_verts = flat.len() / 2;
+
+    scratch.flat.clear();
+    scratch.hole_indices.clear();
+
+    for c in &ext[..ext_len] {
+        scratch.flat.push(c.x as f64);
+        scratch.flat.push(c.y as f64);
+    }
+    for hole in poly.interiors() {
+        let h_coords = &hole.0;
+        let h_len = unique_ring_len(h_coords);
+        if h_len < 3 {
+            continue;
+        }
+        scratch.hole_indices.push(scratch.flat.len() / 2);
+        for c in &h_coords[..h_len] {
+            scratch.flat.push(c.x as f64);
+            scratch.flat.push(c.y as f64);
+        }
+    }
+
+    let n_verts = scratch.flat.len() / 2;
     if n_verts < 3 {
-        return MeshData::default();
+        return;
     }
-    let tri_idx = match earcutr::earcut(&flat, &hole_indices, 2) {
+    let tri_idx = match earcutr::earcut(&scratch.flat, &scratch.hole_indices, 2) {
         Ok(v) if !v.is_empty() => v,
-        _ => return MeshData::default(),
+        _ => return,
     };
-    let mut positions = Vec::with_capacity(n_verts);
-    let mut normals = Vec::with_capacity(n_verts);
-    let mut colors = Vec::with_capacity(n_verts);
+
+    let base = out.positions.len() as u32;
+    out.positions.reserve(n_verts);
+    out.normals.reserve(n_verts);
+    out.colors.reserve(n_verts);
     for i in 0..n_verts {
-        let (wx, wz) = mvt_to_xz(flat[i * 2] as f32, flat[i * 2 + 1] as f32, scale);
-        positions.push([wx, height, wz]);
-        normals.push(normal);
-        colors.push(color);
+        let pt = Coord {
+            x: scratch.flat[i * 2] as f32,
+            y: scratch.flat[i * 2 + 1] as f32,
+        };
+        push_ring_vertex(pt, scale, plane_val, normal, color, is_2d, out);
     }
-    let mut indices: Vec<u32> = tri_idx.iter().map(|&i| i as u32).collect();
-    // MVT exteriors are CW; earcut produces CW triangles. Reverse to get CCW front faces.
-    indices.reverse();
-    MeshData {
-        positions,
-        normals,
-        colors,
-        indices,
+
+    // MVT exteriors are CW and earcut emits CW-oriented triangles in MVT (x,y),
+    // which map to -Y (3D) or -Z (2D) normals unless each triangle is reversed.
+    out.indices.reserve(tri_idx.len());
+    for tri in tri_idx.chunks_exact(3) {
+        out.indices.push(base + tri[2] as u32);
+        out.indices.push(base + tri[1] as u32);
+        out.indices.push(base + tri[0] as u32);
     }
 }
 
-fn triangulate_ring_2d(
-    poly: &Polygon<f32>,
-    scale: f32,
-    z_depth: f32,
-    normal: [f32; 3],
-    color: [f32; 4],
-) -> MeshData {
-    let mut flat: Vec<f64> = Vec::new();
-    let mut hole_indices: Vec<usize> = Vec::new();
-    for c in &poly.exterior().0 {
-        flat.push(c.x as f64);
-        flat.push(c.y as f64);
+#[inline]
+fn ring_signed_area(coords: &[Coord<f32>]) -> f32 {
+    let n = coords.len();
+    let mut area = 0.0f32;
+    for i in 0..n {
+        let a = coords[i];
+        let b = coords[(i + 1) % n];
+        area += a.x * b.y - b.x * a.y;
     }
-    for hole in poly.interiors() {
-        hole_indices.push(flat.len() / 2);
-        for c in &hole.0 {
-            flat.push(c.x as f64);
-            flat.push(c.y as f64);
-        }
-    }
-    let n_verts = flat.len() / 2;
-    if n_verts < 3 {
-        return MeshData::default();
-    }
-    let tri_idx = match earcutr::earcut(&flat, &hole_indices, 2) {
-        Ok(v) if !v.is_empty() => v,
-        _ => return MeshData::default(),
-    };
-    let mut positions = Vec::with_capacity(n_verts);
-    let mut normals = Vec::with_capacity(n_verts);
-    let mut colors = Vec::with_capacity(n_verts);
-    for i in 0..n_verts {
-        let (wx, wy) = mvt_to_xy(flat[i * 2] as f32, flat[i * 2 + 1] as f32, scale);
-        positions.push([wx, wy, z_depth]);
-        normals.push(normal);
-        colors.push(color);
-    }
-    let mut indices: Vec<u32> = tri_idx.iter().map(|&i| i as u32).collect();
-    indices.reverse();
-    MeshData {
-        positions,
-        normals,
-        colors,
-        indices,
-    }
+    area * 0.5
 }
 
-fn build_walls(
-    coords: &[&Coord<f32>],
+fn append_walls(
+    coords: &[Coord<f32>],
     scale: f32,
     min_h: f32,
     max_h: f32,
     color: [f32; 4],
-) -> MeshData {
-    let n = coords.len();
-    if n < 2 {
-        return MeshData::default();
+    is_hole: bool,
+    out: &mut MeshData,
+) {
+    let end = unique_ring_len(coords);
+    if end < 2 {
+        return;
     }
-    let close = n > 2
-        && (coords[0].x - coords[n - 1].x).abs() < 1e-4
-        && (coords[0].y - coords[n - 1].y).abs() < 1e-4;
-    let end = if close { n - 1 } else { n };
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut colors = Vec::new();
-    let mut indices = Vec::new();
+
+    let area = ring_signed_area(&coords[..end]);
+    let flip = if is_hole { area > 0.0 } else { area < 0.0 };
+
+    out.positions.reserve(end * 4);
+    out.normals.reserve(end * 4);
+    out.colors.reserve(end * 4);
+    out.indices.reserve(end * 6);
+
     for i in 0..end {
         let a = coords[i];
         let b = coords[(i + 1) % end];
@@ -449,29 +513,139 @@ fn build_walls(
         let dx = bx - ax;
         let dz = bz - az;
         let len = (dx * dx + dz * dz).sqrt();
-        let (nx, nz) = if len > 1e-6 {
-            (dz / len, -dx / len)
-        } else {
-            (0.0, 1.0)
-        };
-        let base = positions.len() as u32;
-        positions.extend_from_slice(&[
+        if len < 1e-6 {
+            continue;
+        }
+        let sign = if flip { -1.0 } else { 1.0 };
+        let (nx, nz) = ((dz / len) * sign, (-dx / len) * sign);
+        let base = out.positions.len() as u32;
+        out.positions.extend_from_slice(&[
             [ax, min_h, az],
             [bx, min_h, bz],
             [bx, max_h, bz],
             [ax, max_h, az],
         ]);
         let wn = [nx, 0.0, nz];
-        for _ in 0..4 {
-            normals.push(wn);
-            colors.push(color);
+        out.normals.extend_from_slice(&[wn; 4]);
+        out.colors.extend_from_slice(&[color; 4]);
+        if flip {
+            out.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        } else {
+            out.indices
+                .extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
         }
-        indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
     }
-    MeshData {
-        positions,
-        normals,
-        colors,
-        indices,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::mesh::VertexAttributeValues;
+
+    fn assert_tri_normal_direction(out: &MeshData, expected_axis_sign: Vec3) {
+        assert!(!out.indices.is_empty());
+        for tri in out.indices.chunks_exact(3) {
+            let a = Vec3::from(out.positions[tri[0] as usize]);
+            let b = Vec3::from(out.positions[tri[1] as usize]);
+            let c = Vec3::from(out.positions[tri[2] as usize]);
+            let n = (b - a).cross(c - a);
+            assert!(
+                n.dot(expected_axis_sign) > 0.0,
+                "Expected normal along {:?}, got {:?}",
+                expected_axis_sign,
+                n
+            );
+        }
+    }
+
+    #[test]
+    fn extruded_polygon_quad_and_earcut_emit_upward_roofs_and_outward_walls() {
+        // CW in MVT (x-right, y-down) square -> fast-path 4-vertex convex quad
+        let quad = Polygon::new(
+            LineString::from(vec![
+                Coord { x: 100.0, y: 100.0 },
+                Coord { x: 200.0, y: 100.0 },
+                Coord { x: 200.0, y: 200.0 },
+                Coord { x: 100.0, y: 200.0 },
+                Coord { x: 100.0, y: 100.0 },
+            ]),
+            vec![],
+        );
+        let mut scratch = EarcutScratch::default();
+        let mut roof = MeshData::default();
+        append_flat_polygon(&quad, 0.02, 1.0, [1.0; 4], &mut scratch, &mut roof);
+        assert_eq!(roof.positions.len(), 4); // closing duplicate stripped
+        assert_tri_normal_direction(&roof, Vec3::Y);
+
+        // Concave L-shape -> earcutr fallback
+        let l_shape = Polygon::new(
+            LineString::from(vec![
+                Coord { x: 0.0, y: 0.0 },
+                Coord { x: 200.0, y: 0.0 },
+                Coord { x: 200.0, y: 100.0 },
+                Coord { x: 100.0, y: 100.0 },
+                Coord { x: 100.0, y: 200.0 },
+                Coord { x: 0.0, y: 200.0 },
+                Coord { x: 0.0, y: 0.0 },
+            ]),
+            vec![],
+        );
+        let mut extruded = MeshData::default();
+        append_extruded_polygon(&l_shape, 0.02, 0.0, 2.0, [1.0; 4], &mut scratch, &mut extruded);
+        for tri in extruded.indices.chunks_exact(3) {
+            let a = Vec3::from(extruded.positions[tri[0] as usize]);
+            let b = Vec3::from(extruded.positions[tri[1] as usize]);
+            let c = Vec3::from(extruded.positions[tri[2] as usize]);
+            let geom_n = (b - a).cross(c - a);
+            let stored_n = Vec3::from(extruded.normals[tri[0] as usize]);
+            assert!(geom_n.dot(stored_n) > 0.0);
+        }
+    }
+
+    #[test]
+    fn geometry_2d_polygons_and_lines_emit_plus_z_winding() {
+        let poly = Polygon::new(
+            LineString::from(vec![
+                Coord { x: 10.0, y: 10.0 },
+                Coord { x: 50.0, y: 10.0 },
+                Coord { x: 50.0, y: 50.0 },
+                Coord { x: 10.0, y: 50.0 },
+                Coord { x: 10.0, y: 10.0 },
+            ]),
+            vec![],
+        );
+        let mut scratch = EarcutScratch::default();
+        let mut out = MeshData::default();
+        append_flat_polygon_2d(&poly, 0.02, 0.0, [1.0; 4], &mut scratch, &mut out);
+        assert_tri_normal_direction(&out, Vec3::Z);
+
+        let ls = LineString::from(vec![Coord { x: 0.0, y: 0.0 }, Coord { x: 100.0, y: 0.0 }]);
+        let mut line_out = MeshData::default();
+        append_line_2d(&ls, 0.02, 0.0, 0.2, [1.0; 4], &mut line_out);
+        assert_tri_normal_direction(&line_out, Vec3::Z);
+    }
+
+    #[test]
+    fn bevy_mesh_quantizes_colors_and_compresses_indices() {
+        let poly = Polygon::new(
+            LineString::from(vec![
+                Coord { x: 0.0, y: 0.0 },
+                Coord { x: 10.0, y: 0.0 },
+                Coord { x: 10.0, y: 10.0 },
+                Coord { x: 0.0, y: 0.0 },
+            ]),
+            vec![],
+        );
+        let mut scratch = EarcutScratch::default();
+        let mut out = MeshData::default();
+        append_flat_polygon(&poly, 0.02, 0.0, [0.5, 0.25, 0.75, 1.0], &mut scratch, &mut out);
+        let mesh = out.into_bevy_mesh(true, RenderAssetUsages::MAIN_WORLD, true);
+
+        assert!(matches!(mesh.indices(), Some(Indices::U16(_))));
+        assert!(matches!(
+            mesh.attribute(Mesh::ATTRIBUTE_COLOR),
+            Some(VertexAttributeValues::Unorm8x4(_))
+        ));
     }
 }

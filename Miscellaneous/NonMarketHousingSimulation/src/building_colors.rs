@@ -1,24 +1,19 @@
-//! Ownership-tier color palette and `StandardMaterial` builders.
+//! Ownership-tier color palette and `StandardMaterial` / `ColorMaterial` builders.
 
 use crate::components::OwnershipTier;
+use bevy::color::Hsla;
 use bevy::prelude::*;
 
 // Material cache keys
 
-pub const MAT_PROXY_INVISIBLE: &str = "building_proxy_invisible";
-pub const MAT_CONVERTED: &str = "building_converted";
-pub const MAT_CONSTRUCTION: &str = "building_construction";
 pub const MAT_BUILDING_UNIFIED: &str = "building_unified";
-
-/// Returns the cache key for the per-tier building visual material.
-pub fn tier_material_key(tier: u8) -> String {
-    format!("building_tier_{tier}")
-}
+pub const MAT_HIGHLIGHT_HOVER: &str = "building_highlight_hover";
+pub const MAT_HIGHLIGHT_SELECT: &str = "building_highlight_select";
+pub const MAT_HIGHLIGHT_MASS: &str = "building_highlight_mass";
 
 // sRGB tier colors
 
 /// sRGB `Color` for the building's visual material of a given ownership tier.
-/// Used as `base_color` in a plain `StandardMaterial`.
 pub fn tier_srgb_color(tier: u8) -> Color {
     match tier {
         OwnershipTier::CITY => Color::srgb(0.85, 0.28, 0.18), // terracotta
@@ -30,6 +25,15 @@ pub fn tier_srgb_color(tier: u8) -> Color {
         OwnershipTier::CONSTRUCTION => Color::srgb(1.0, 0.5, 0.0), // orange
         _ => Color::srgb(0.88, 0.78, 0.60),                   // warm sand (market)
     }
+}
+
+/// Returns a boosted highlight `Color` for hover or selection overlays.
+pub fn highlight_color(base: Color, is_selected: bool) -> Color {
+    let mut hsla: Hsla = base.into();
+    hsla.saturation = (hsla.saturation * 1.5).min(1.0);
+    let l_bump = if is_selected { 1.3 } else { 1.15 };
+    hsla.lightness = (hsla.lightness * l_bump).min(1.0);
+    hsla.into()
 }
 
 /// sRGB color used in UI badges and the map legend.
@@ -53,7 +57,7 @@ pub fn tier_label(tier: u8) -> &'static str {
 
 // Material builders
 
-/// Single vertex-color material for all buildings.
+/// Single vertex-color material for all unified per-tile buildings.
 pub fn unified_building_material() -> StandardMaterial {
     StandardMaterial {
         base_color: Color::WHITE,
@@ -65,12 +69,14 @@ pub fn unified_building_material() -> StandardMaterial {
     }
 }
 
-/// Standard PBR material for a given ownership tier.
-/// Buildings of the same tier share one material handle in `MaterialCache`.
-pub fn tier_base_material(tier: u8) -> StandardMaterial {
+/// Highlight 3D material for hovered, selected, or mass-dragged overlays.
+pub fn highlight_material_3d(base: Color, is_selected: bool) -> StandardMaterial {
+    let col = highlight_color(base, is_selected);
+    let lin = col.to_linear();
     StandardMaterial {
-        base_color: tier_srgb_color(tier),
-        perceptual_roughness: 0.85,
+        base_color: col,
+        emissive: LinearRgba::new(lin.red * 0.25, lin.green * 0.25, lin.blue * 0.25, 1.0),
+        perceptual_roughness: 0.65,
         metallic: 0.0,
         double_sided: false,
         cull_mode: Some(bevy::render::render_resource::Face::Back),
@@ -78,38 +84,10 @@ pub fn tier_base_material(tier: u8) -> StandardMaterial {
     }
 }
 
-/// Fully transparent but hit-testable by `MeshPickingPlugin`.
-pub fn proxy_invisible_material() -> StandardMaterial {
-    StandardMaterial {
-        base_color: Color::srgba(0.0, 0.0, 0.0, 0.0),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    }
-}
-
-/// Bright cyan for player-converted buildings.
-pub fn converted_material() -> StandardMaterial {
-    StandardMaterial {
-        base_color: Color::srgb(0.10, 0.88, 0.82),
-        emissive: LinearRgba::new(0.04, 0.38, 0.36, 1.0),
-        perceptual_roughness: 0.60,
-        double_sided: false,
-        cull_mode: Some(bevy::render::render_resource::Face::Back),
-        ..default()
-    }
-}
-
-/// Orange for construction buildings.
-pub fn construction_material() -> StandardMaterial {
-    StandardMaterial {
-        base_color: Color::srgb(0.95, 0.55, 0.10),
-        emissive: LinearRgba::new(0.20, 0.08, 0.0, 1.0),
-        perceptual_roughness: 0.70,
-        double_sided: false,
-        cull_mode: Some(bevy::render::render_resource::Face::Back),
+/// Highlight 2D material for hovered, selected, or mass-dragged overlays.
+pub fn highlight_material_2d(base: Color, is_selected: bool) -> ColorMaterial {
+    ColorMaterial {
+        color: highlight_color(base, is_selected),
         ..default()
     }
 }

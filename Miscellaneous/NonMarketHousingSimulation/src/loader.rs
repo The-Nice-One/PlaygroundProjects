@@ -1,4 +1,4 @@
-//! Tile fetching, decoding, and batched entity spawning.
+//! Tile fetching, decoding, caching, and budgeted entity spawning.
 
 use bevy::picking::Pickable;
 use bevy::prelude::*;
@@ -8,20 +8,15 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 
-use crate::building_colors::{
-    self, MAT_BUILDING_UNIFIED, MAT_PROXY_INVISIBLE, proxy_invisible_material, tier_base_material,
-    tier_material_key, unified_building_material,
-};
-use crate::cache::{ColorMaterialCache, MaterialCache, TileLruCache};
-use crate::components::{
-    BaseMaterial2d, BaseMaterial3d, BuildingAabb2D, BuildingCenter, BuildingProxyMarker, MapLayer,
-    OwnershipTier, PlayerConverted, Selectable, TileCoord, TileRoot,
-};
+use crate::building_colors::{MAT_BUILDING_UNIFIED, unified_building_material};
+use crate::cache::{ColorMaterialCache, MaterialCache, RawTileCache, TileLruCache};
+use crate::components::{MapLayer, TileCoord, TileRoot};
 use crate::events::{LoadTileEvent, UnloadTileEvent};
-use crate::lot_database::{BinTiers, LotDatabase};
+use crate::lot_database::BinTiers;
+use crate::mesher::EarcutScratch;
 use crate::plugin::{MapConfig, RenderMode};
-use crate::renderer::is_rail_class;
-use crate::renderer::{BuildingProxy, RendererRegistry, RendererSnapshot};
+use crate::renderer::{RendererRegistry, RendererSnapshot, is_rail_class};
+use crate::spatial_grid::{BuildingSpatialGrid, TileSpatialGrid};
 use crate::style::layer_style;
 use crate::types::{ParsedFeature, convert_mvt_value};
 
@@ -36,7 +31,7 @@ pub trait TileSource: Send + Sync + 'static {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Vec<u8>>, String>> + Send>>;
 }
 
-// Bevy resources
+// Async task spawning
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_task<F>(fut: F, handle: Option<&TokioHandle>)
@@ -63,7 +58,7 @@ pub struct TokioHandle(pub tokio::runtime::Handle);
 pub struct TokioHandle;
 
 #[derive(Resource, Clone)]
-pub struct TileQueue(pub Arc<Mutex<VecDeque<TileRenderData>>>);
+pub struct TileQueue(pub Arc<Mutex<VecDeque<TileLoadOutcome>>>);
 
 #[derive(Resource, Clone)]
 pub struct ArcTileSource(pub Arc<dyn TileSource>);
@@ -88,15 +83,22 @@ async fn yield_to_browser() {
 
 // Tile render data
 
-/// Produced entirely on the tokio worker and received by the Bevy main thread.
+pub enum TileLoadOutcome {
+    Ready(TileRenderData),
+    Empty { coord: TileCoord, generation: u64 },
+    Failed { coord: TileCoord, generation: u64 },
+}
+
+/// Produced off the main thread and consumed by `process_loaded_tiles_system`.
 pub struct TileRenderData {
     pub coord: TileCoord,
+    pub generation: u64,
     /// Non-building layers like roads, water, parks, etc.
     pub layer_meshes: Vec<LayerMeshPayload>,
-    /// Unified building mesh for the whole tile.
+    /// Unified vertex-colored building mesh for the entire tile.
     pub building_mesh: Option<Mesh>,
-    /// Per-building AABB data for invisible picking cuboids.
-    pub building_proxies: Vec<BuildingProxy>,
+    /// Pre-built per-tile spatial index for interactive `LotDatabase` buildings.
+    pub spatial_grid: TileSpatialGrid,
     /// Render state for mode-switching verification.
     pub mode: RenderMode,
 }
@@ -114,6 +116,7 @@ pub fn handle_load_events_system(
     source: Option<Res<ArcTileSource>>,
     handle: Res<TokioHandle>,
     queue: Res<TileQueue>,
+    raw_cache: Res<RawTileCache>,
     registry: Res<RendererRegistry>,
     config: Res<MapConfig>,
     bin_tiers: Res<BinTiers>,
@@ -125,16 +128,12 @@ pub fn handle_load_events_system(
         return;
     };
 
-    let snapshot = registry.snapshot(config.clone(), Arc::clone(&bin_tiers.0), mode.get().clone());
-
-    let mut requests: Vec<(TileCoord, f32)> = events
+    let mut requests: Vec<(TileCoord, u64, f32)> = events
         .read()
         .filter_map(|ev| {
-            if cache.begin_load(ev.coord) {
-                Some((ev.coord, f32::MAX))
-            } else {
-                None
-            }
+            cache
+                .begin_load(ev.coord)
+                .map(|epoch| (ev.coord, epoch, f32::MAX))
         })
         .collect();
 
@@ -142,35 +141,62 @@ pub fn handle_load_events_system(
         return;
     }
 
+    let snapshot = registry.snapshot(config.clone(), bin_tiers.clone(), mode.get().clone());
+
     if let Ok(cam_tf) = camera_q.single() {
         let cam_xz = Vec2::new(cam_tf.translation().x, cam_tf.translation().z);
-        for (coord, dist) in &mut requests {
+        for (coord, _, dist) in &mut requests {
             *dist = cam_xz.distance(config.tile_world_xz(*coord));
         }
-        requests.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        requests.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
     }
 
-    for (coord, _) in requests {
+    for (coord, generation, _) in requests {
         let src = Arc::clone(&source.0);
         let q = queue.0.clone();
+        let rc = raw_cache.clone();
         let snap = snapshot.clone();
 
         spawn_task(
             async move {
-                match src.get_tile(coord.z, coord.x, coord.y).await {
-                    Ok(Some(raw)) => {
-                        #[cfg(target_arch = "wasm32")]
-                        yield_to_browser().await; // Give the render loop a frame before heavy work
-
-                        match decode_mesh_tile(coord, raw, &snap) {
-                            Ok(data) => {
-                                q.lock().unwrap().push_back(data);
-                            }
-                            Err(e) => warn!("Mesh build error for {coord}: {e}"),
+                let mvt_bytes: Arc<Vec<u8>> = if let Some(cached) = rc.get(&coord) {
+                    cached
+                } else {
+                    match src.get_tile(coord.z, coord.x, coord.y).await {
+                        Ok(Some(raw)) => {
+                            let decompressed = Arc::new(decompress_if_gzip(raw));
+                            rc.insert(coord, Arc::clone(&decompressed));
+                            decompressed
+                        }
+                        Ok(None) => {
+                            q.lock()
+                                .unwrap()
+                                .push_back(TileLoadOutcome::Empty { coord, generation });
+                            return;
+                        }
+                        Err(e) => {
+                            warn!("Fetch error for {coord}: {e}");
+                            q.lock()
+                                .unwrap()
+                                .push_back(TileLoadOutcome::Failed { coord, generation });
+                            return;
                         }
                     }
-                    Ok(None) => info!("Tile {coord} not present in source"),
-                    Err(e) => warn!("Fetch error for {coord}: {e}"),
+                };
+
+                #[cfg(target_arch = "wasm32")]
+                yield_to_browser().await;
+
+                match decode_mesh_tile(coord, generation, &mvt_bytes, &snap) {
+                    Ok(data) => {
+                        q.lock().unwrap().push_back(TileLoadOutcome::Ready(data));
+                    }
+                    Err(e) => {
+                        warn!("Mesh build error for {coord}: {e}");
+                        q.lock()
+                            .unwrap()
+                            .push_back(TileLoadOutcome::Failed { coord, generation });
+                    }
                 }
             },
             Some(&handle),
@@ -183,10 +209,9 @@ pub fn handle_load_events_system(
 pub fn process_loaded_tiles_system(
     queue: Res<TileQueue>,
     config: Res<MapConfig>,
-    lot_db: Res<LotDatabase>,
-    bin_tiers: Res<BinTiers>,
     mode: Res<State<RenderMode>>,
     mut cache: ResMut<TileLruCache>,
+    mut spatial_grid: ResMut<BuildingSpatialGrid>,
     mut mat_cache: ResMut<MaterialCache>,
     mut col_cache: ResMut<ColorMaterialCache>,
     mut commands: Commands,
@@ -195,280 +220,178 @@ pub fn process_loaded_tiles_system(
     mut col_mats: ResMut<Assets<ColorMaterial>>,
     mut unload_ev: MessageWriter<UnloadTileEvent>,
 ) {
+    #[cfg(target_arch = "wasm32")]
+    const MAX_TILES_PER_FRAME: usize = 1;
+    #[cfg(not(target_arch = "wasm32"))]
+    const MAX_TILES_PER_FRAME: usize = 3;
+
+    #[cfg(target_arch = "wasm32")]
+    const MAX_ENTITIES_PER_FRAME: usize = 80;
+    #[cfg(not(target_arch = "wasm32"))]
     const MAX_ENTITIES_PER_FRAME: usize = 400;
+
+    let mut tile_budget = MAX_TILES_PER_FRAME;
     let mut entity_budget = MAX_ENTITIES_PER_FRAME;
     let mut q = queue.0.lock().unwrap();
 
-    while entity_budget > 0 {
-        let data = match q.pop_front() {
-            Some(d) => d,
+    while tile_budget > 0 && entity_budget > 0 {
+        let outcome = match q.pop_front() {
+            Some(o) => o,
             None => break,
         };
 
-        // Safety check to avoid instantiating out-of-sync tile data
-        // constructed during camera layout switching.
-        if data.mode != *mode.get() {
-            cache.remove(&data.coord);
+        let mut data = match outcome {
+            TileLoadOutcome::Empty { coord, generation } => {
+                cache.mark_empty(coord, generation);
+                continue;
+            }
+            TileLoadOutcome::Failed { coord, generation } => {
+                cache.fail_load(&coord, generation);
+                continue;
+            }
+            TileLoadOutcome::Ready(d) => d,
+        };
+
+        // Drop builds from superseded mode switches.
+        if data.generation != cache.generation() || data.mode != *mode.get() {
             continue;
         }
 
-        // Estimate entities
-        let estimated = 1
-            + data.layer_meshes.len()
-            + (if data.building_mesh.is_some() { 1 } else { 0 })
-            + data.building_proxies.len() * 2;
-
+        let estimated = 1 + data.layer_meshes.len() + usize::from(data.building_mesh.is_some());
         if estimated > entity_budget && entity_budget < MAX_ENTITIES_PER_FRAME {
-            q.push_front(data);
+            q.push_front(TileLoadOutcome::Ready(data));
             break;
         }
+        tile_budget -= 1;
         entity_budget = entity_budget.saturating_sub(estimated);
 
         let coord = data.coord;
-        let mut offset = config.tile_world_offset(coord);
-        if *mode.get() == RenderMode::Mode2D {
-            offset = Vec3::new(offset.x, -offset.z, 0.0);
-        }
+        let offset = BuildingSpatialGrid::tile_origin_for_mode(&config, coord, mode.get().clone());
         let tile_tf = Transform::from_translation(offset);
 
-        // Tile root
         let root_entity = commands
             .spawn((
                 TileRoot,
                 coord,
                 tile_tf,
+                GlobalTransform::from(tile_tf),
                 Visibility::default(),
                 InheritedVisibility::default(),
             ))
             .id();
 
-        if let Some(evicted) = cache.finish_load(coord, root_entity) {
-            unload_ev.write(UnloadTileEvent { coord: evicted });
+        let (evicted, replaced) = cache.finish_load(coord, root_entity);
+        if let Some(old_root) = replaced {
+            commands.entity(old_root).despawn();
+        }
+        if let Some(evicted_coord) = evicted {
+            unload_ev.write(UnloadTileEvent {
+                coord: evicted_coord,
+            });
         }
 
+        let mut building_mesh_handle: Handle<Mesh> = Handle::default();
+        let is_2d = *mode.get() == RenderMode::Mode2D;
+
         commands.entity(root_entity).with_children(|parent| {
-            if *mode.get() == RenderMode::Mode2D {
-                info!("process_loaded_tiles_system: Spawning 2D elements for tile {}. Layers: {}, Proxies: {}", coord, data.layer_meshes.len(), data.building_proxies.len());
+            if is_2d {
                 let white_mat = col_cache.get_or_create("base_2d", &mut col_mats, || {
-                    ColorMaterial { color: Color::WHITE, ..default() }
+                    ColorMaterial {
+                        color: Color::WHITE,
+                        ..default()
+                    }
                 });
 
                 for payload in data.layer_meshes {
-                    // 2D Layer z-ordering
                     let z = match payload.layer.as_str() {
-                        "landcover"                    => 1.0,
-                        "landuse"                      => 2.0,
-                        "park"                         => 3.0,
-                        "water" | "waterway"           => 4.0,
-                        "transportation"               => 5.0,
-                        "transportation_minor"         => 5.1,
-                        "transportation_rail"          => 5.5,
-                        "aeroway"                      => 4.5,
-                        "aeroway_runway"               => 4.6,
-                        _                              => 0.0,
+                        "landcover" => 1.0,
+                        "landuse" => 2.0,
+                        "park" => 3.0,
+                        "water" | "waterway" => 4.0,
+                        "aeroway" => 4.5,
+                        "aeroway_runway" => 4.6,
+                        "transportation" => 5.0,
+                        "transportation_minor" => 5.1,
+                        "transportation_rail" => 5.5,
+                        _ => 0.0,
                     };
+                    let local_tf = Transform::from_xyz(0.0, 0.0, z);
                     parent.spawn((
                         Mesh2d(meshes.add(payload.mesh)),
                         MeshMaterial2d(white_mat.clone()),
-                        Transform::from_xyz(0.0, 0.0, z),
+                        local_tf,
+                        GlobalTransform::from_translation(offset + local_tf.translation),
                         Visibility::default(),
-                        MapLayer(payload.layer.clone()),
+                        MapLayer(payload.layer),
                         Pickable::IGNORE,
-                        Selectable {
-                            tile_coord: coord,
-                            layer: payload.layer,
-                            feature_id: None,
-                        },
                     ));
                 }
 
                 if let Some(mesh) = data.building_mesh {
+                    building_mesh_handle = meshes.add(mesh);
+                    let local_tf = Transform::from_xyz(0.0, 0.0, 6.0);
                     parent.spawn((
-                        Mesh2d(meshes.add(mesh)),
-                        MeshMaterial2d(white_mat.clone()),
-                        Transform::from_xyz(0.0, 0.0, 6.0),
+                        Mesh2d(building_mesh_handle.clone()),
+                        MeshMaterial2d(white_mat),
+                        local_tf,
+                        GlobalTransform::from_translation(offset + local_tf.translation),
                         Visibility::default(),
                         MapLayer("building".to_owned()),
                         Pickable::IGNORE,
                     ));
                 }
-
-                for proxy in data.building_proxies {
-                    let lot_data = lot_db.get(proxy.bin).cloned();
-                    let tier = bin_tiers.0.get(&proxy.bin).copied().unwrap_or(proxy.tier);
-
-                    // Directly instantiate 2D color blocks because we cleared proxy vertex colors.
-                    let proxy_mat = if tier == OwnershipTier::CONVERTED {
-                        let mat = mat_cache.get_or_create(
-                            building_colors::MAT_CONVERTED, &mut materials, building_colors::converted_material,
-                        );
-                        let cm = col_cache.get_or_create(building_colors::MAT_CONVERTED, &mut col_mats, || {
-                            ColorMaterial { color: building_colors::converted_material().base_color, ..default() }
-                        });
-                        (Some(MeshMaterial3d(mat)), MeshMaterial2d(cm))
-                    } else if tier == OwnershipTier::CONSTRUCTION {
-                        let mat = mat_cache.get_or_create(
-                            building_colors::MAT_CONSTRUCTION, &mut materials, building_colors::construction_material,
-                        );
-                        let cm = col_cache.get_or_create(building_colors::MAT_CONSTRUCTION, &mut col_mats, || {
-                            ColorMaterial { color: building_colors::construction_material().base_color, ..default() }
-                        });
-                        (Some(MeshMaterial3d(mat)), MeshMaterial2d(cm))
-                    } else {
-                        let mat_key = format!("tier_2d_{}", tier);
-                        let cm = col_cache.get_or_create(&mat_key, &mut col_mats, || {
-                            ColorMaterial { color: building_colors::tier_srgb_color(tier), ..default() }
-                        });
-                        (None::<MeshMaterial3d<StandardMaterial>>, MeshMaterial2d(cm))
-                    };
-
-                    let mut proxy_cmd = parent.spawn((
-                        Mesh2d(meshes.add(proxy.mesh)),
-                        proxy_mat.1.clone(),
-                        BaseMaterial2d(proxy_mat.1.0.clone()),
-                        Transform::from_xyz(0.0, 0.0, 7.0),
-                        Visibility::default(),
-                        MapLayer("building".to_owned()),
-                        BuildingProxyMarker,
-                        BuildingCenter(proxy.center),
-                        BuildingAabb2D {
-                            min: proxy.center.truncate() - proxy.half_extents.truncate(),
-                            max: proxy.center.truncate() + proxy.half_extents.truncate(),
-                        },
-                        Selectable {
-                            tile_coord: coord,
-                            layer: "building".to_owned(),
-                            feature_id: Some(proxy.bin as u64),
-                        },
-                    ));
-
-                    if let Some(mat3d) = proxy_mat.0 {
-                        proxy_cmd.insert((mat3d.clone(), BaseMaterial3d(mat3d.0.clone())));
-                    }
-                    if let Some(data) = lot_data {
-                        proxy_cmd.insert(data);
-                    }
-                }
             } else {
-            for payload in data.layer_meshes {
-                let style = layer_style(&payload.layer);
-                let mat = mat_cache.get_or_create(&payload.mat_key, &mut materials, || {
-                    style.into_material()
-                });
-                // Y offsets per layer to prevent z-fighting in 3D.
-                let y_nudge = match payload.layer.as_str() {
-                    "landcover"                 => 0.00,
-                    "landuse"                   => 0.02,
-                    "park"                      => 0.04,
-                    "water" | "waterway"        => 0.06,
-                    "transportation"            => 0.08,
-                    "transportation_minor"      => 0.09,
-                    "transportation_rail"       => 0.10,
-                    "aeroway"                   => 0.05,
-                    "aeroway_runway"            => 0.07,
-                    _                           => 0.00,
-                };
-                parent.spawn((
-                    Mesh3d(meshes.add(payload.mesh)),
-                    MeshMaterial3d(mat),
-                    Transform::from_xyz(0.0, y_nudge, 0.0),
-                    Visibility::default(),
-                    MapLayer(payload.layer.clone()),
-                    Pickable::IGNORE,
-                    Selectable {
-                        tile_coord: coord,
-                        layer: payload.layer,
-                        feature_id: None,
-                    },
-                ));
-            }
+                for payload in data.layer_meshes {
+                    let style = layer_style(&payload.layer);
+                    let mat = mat_cache.get_or_create(&payload.mat_key, &mut materials, || {
+                        style.into_material()
+                    });
+                    let y_nudge = match payload.layer.as_str() {
+                        "landcover" => 0.00,
+                        "landuse" => 0.02,
+                        "park" => 0.04,
+                        "aeroway" => 0.05,
+                        "water" | "waterway" => 0.06,
+                        "aeroway_runway" => 0.07,
+                        "transportation" => 0.08,
+                        "transportation_minor" => 0.09,
+                        "transportation_rail" => 0.10,
+                        _ => 0.00,
+                    };
+                    let local_tf = Transform::from_xyz(0.0, y_nudge, 0.0);
+                    parent.spawn((
+                        Mesh3d(meshes.add(payload.mesh)),
+                        MeshMaterial3d(mat),
+                        local_tf,
+                        GlobalTransform::from_translation(offset + local_tf.translation),
+                        Visibility::default(),
+                        MapLayer(payload.layer),
+                        Pickable::IGNORE,
+                    ));
+                }
 
-            if let Some(mesh) = data.building_mesh {
-                let mat = mat_cache.get_or_create(MAT_BUILDING_UNIFIED, &mut materials, unified_building_material);
-                parent.spawn((
-                    Mesh3d(meshes.add(mesh)),
-                    MeshMaterial3d(mat),
-                    Transform::default(),
-                    Visibility::default(),
-                    MapLayer("building".to_owned()),
-                    Pickable::IGNORE,
-                ));
-            }
-
-            // Individual buildings that are pickable and have accurate geometry
-            let invisible_mat = mat_cache.get_or_create(
-                MAT_PROXY_INVISIBLE,
-                &mut materials,
-                proxy_invisible_material,
-            );
-
-            for proxy in data.building_proxies {
-                // Check BinTiers for live converted or construction state to survive mode switches.
-                let effective_tier = bin_tiers.0.get(&proxy.bin).copied().unwrap_or(proxy.tier);
-                let mat = if effective_tier == OwnershipTier::CONVERTED {
-                    mat_cache.get_or_create(building_colors::MAT_CONVERTED, &mut materials, building_colors::converted_material)
-                } else if effective_tier == OwnershipTier::CONSTRUCTION {
-                    mat_cache.get_or_create(building_colors::MAT_CONSTRUCTION, &mut materials, building_colors::construction_material)
-                } else {
-                    let mat_key = tier_material_key(effective_tier);
-                    mat_cache.get_or_create(&mat_key, &mut materials, || {
-                        tier_base_material(effective_tier)
-                    })
-                };
-
-                let lot_data = lot_db.get(proxy.bin).cloned();
-
-                let mut proxy_cmd = parent
-                    .spawn((
-                        Mesh3d(meshes.add(proxy.mesh)),
-                        MeshMaterial3d(mat.clone()),
-                        BaseMaterial3d(mat),
+                if let Some(mesh) = data.building_mesh {
+                    let mat = mat_cache.get_or_create(
+                        MAT_BUILDING_UNIFIED,
+                        &mut materials,
+                        unified_building_material,
+                    );
+                    building_mesh_handle = meshes.add(mesh);
+                    parent.spawn((
+                        Mesh3d(building_mesh_handle.clone()),
+                        MeshMaterial3d(mat),
                         Transform::default(),
+                        GlobalTransform::from(tile_tf),
                         Visibility::default(),
                         MapLayer("building".to_owned()),
-                        BuildingProxyMarker,
-                        BuildingCenter(proxy.center),
-                        Pickable {
-                            should_block_lower: false,
-                            is_hoverable: false,
-                        },
-                        Selectable {
-                            tile_coord: coord,
-                            layer: "building".to_owned(),
-                            feature_id: Some(proxy.bin as u64),
-                        },
-                    ))
-                ;
-
-                if let Some(ld) = lot_data {
-                    proxy_cmd.insert(ld);
-                }
-
-                // Re-attach simulation state components so game logic sees them.
-                if effective_tier == OwnershipTier::CONVERTED {
-                    proxy_cmd.insert(PlayerConverted {});
-                } else if effective_tier == OwnershipTier::CONSTRUCTION {
-                    if let Some(site) = lot_db.constructions.get(&proxy.bin).cloned() {
-                        proxy_cmd.insert(site);
-                    }
-                }
-
-                let hitbox_mesh = Mesh::from(Cuboid::new(
-                    proxy.half_extents.x * 2.0,
-                    proxy.half_extents.y * 2.0,
-                    proxy.half_extents.z * 2.0,
-                ));
-
-                proxy_cmd.with_children(|proxy_parent| {
-                    proxy_parent.spawn((
-                        Mesh3d(meshes.add(hitbox_mesh)),
-                        MeshMaterial3d(invisible_mat.clone()),
-                        Transform::from_translation(proxy.center),
-                        Pickable::default(),
+                        Pickable::IGNORE,
                     ));
-                });
+                }
             }
-        }});
+        });
+
+        data.spatial_grid.mesh_handle = building_mesh_handle;
+        spatial_grid.insert_tile(data.spatial_grid);
     }
 }
 
@@ -478,44 +401,57 @@ pub fn unload_tile_system(
     mut events: MessageReader<UnloadTileEvent>,
     mut commands: Commands,
     mut lru: ResMut<TileLruCache>,
+    mut spatial_grid: ResMut<BuildingSpatialGrid>,
 ) {
     for ev in events.read() {
         if let Some(root) = lru.roots.get(&ev.coord).copied() {
             commands.entity(root).despawn();
         }
         lru.remove(&ev.coord);
+        spatial_grid.remove_tile(&ev.coord);
     }
 }
 
 // Background worker
 
+fn decompress_if_gzip(raw: Vec<u8>) -> Vec<u8> {
+    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let mut gz = GzDecoder::new(&raw[..]);
+        let mut out = Vec::with_capacity(raw.len() * 2);
+        if gz.read_to_end(&mut out).is_ok() && !out.is_empty() {
+            return out;
+        }
+    }
+    raw
+}
+
 fn decode_mesh_tile(
     coord: TileCoord,
-    raw: Vec<u8>,
+    generation: u64,
+    mvt_bytes: &[u8],
     snapshot: &RendererSnapshot,
 ) -> Result<TileRenderData, String> {
-    // PMTiles reader often returns already decompressed bytes. However, try decompressing first.
-    let buf = {
-        let mut gz = GzDecoder::new(&raw[..]);
-        let mut out = Vec::new();
-        if gz.read_to_end(&mut out).is_ok() && !out.is_empty() {
-            out
-        } else {
-            raw
-        }
-    };
-
-    // Parse MVT
-    let reader = Reader::new(buf).map_err(|e| format!("mvt: {e}"))?;
+    let reader = Reader::new(mvt_bytes.to_vec()).map_err(|e| format!("mvt: {e}"))?;
     let layer_meta = reader
         .get_layer_metadata()
         .map_err(|e| format!("meta: {e}"))?;
 
     let mut layer_meshes = Vec::new();
     let mut building_mesh = None;
-    let mut building_proxies = Vec::new();
+    let mut spatial_grid = TileSpatialGrid::build(
+        coord,
+        BuildingSpatialGrid::tile_origin_for_mode(&snapshot.config, coord, snapshot.mode.clone()),
+        snapshot.mode == RenderMode::Mode2D,
+        Vec::new(),
+    );
+    let mut scratch = EarcutScratch::default();
 
     for meta in layer_meta {
+        // Skip parsing features and property maps for unrendered layers (poi, housenumber, etc.).
+        if !snapshot.wants_layer(&meta.name) {
+            continue;
+        }
+
         let raw_features = match reader.get_features(meta.layer_index) {
             Ok(f) => f,
             Err(_) => continue,
@@ -534,123 +470,118 @@ fn decode_mesh_tile(
             })
             .collect();
 
-        let mut point_sink = Vec::new();
-
         if meta.name == "building" {
-            let (mesh_data, proxies) =
-                snapshot.build_building_layer_unified(&features, coord, &mut point_sink);
-
-            building_mesh = mesh_data.map(|md| md.into_bevy_mesh());
-            building_proxies.extend(proxies);
+            let (mesh, grid) =
+                snapshot.build_building_layer_unified(&features, coord, &mut scratch);
+            building_mesh = mesh;
+            spatial_grid = grid;
         } else if meta.name == "aeroway" {
-            let mut runways = Vec::new();
-            let mut other = Vec::new();
+            let mut runways: Vec<&ParsedFeature> = Vec::new();
+            let mut other: Vec<&ParsedFeature> = Vec::new();
 
             for f in &features {
                 let class = f.prop_str("class").unwrap_or("");
                 if class == "runway" || class == "taxiway" {
-                    runways.push(f.clone());
+                    runways.push(f);
                 } else {
-                    other.push(f.clone());
+                    other.push(f);
                 }
             }
 
-            if let Some((md, mk)) = snapshot.build_layer("aeroway", &other, coord, &mut point_sink)
+            if let Some((mesh, mat_key)) =
+                snapshot.build_layer_refs("aeroway", &other, coord, &mut scratch)
             {
                 layer_meshes.push(LayerMeshPayload {
                     layer: "aeroway".to_owned(),
-                    mesh: md.into_bevy_mesh(),
-                    mat_key: mk,
+                    mesh,
+                    mat_key,
                 });
             }
-            if let Some((md, mk)) =
-                snapshot.build_layer("aeroway_runway", &runways, coord, &mut point_sink)
+            if let Some((mesh, mat_key)) =
+                snapshot.build_layer_refs("aeroway_runway", &runways, coord, &mut scratch)
             {
                 layer_meshes.push(LayerMeshPayload {
                     layer: "aeroway_runway".to_owned(),
-                    mesh: md.into_bevy_mesh(),
-                    mat_key: mk,
+                    mesh,
+                    mat_key,
                 });
             }
         } else if meta.name == "transportation" {
-            let mut minor_feats = Vec::new();
-            let mut major_feats = Vec::new();
-            let mut rail_feats = Vec::new();
+            let mut minor_feats: Vec<&ParsedFeature> = Vec::new();
+            let mut major_feats: Vec<&ParsedFeature> = Vec::new();
+            let mut rail_feats: Vec<&ParsedFeature> = Vec::new();
 
             for f in &features {
                 let class = f.prop_str("class").unwrap_or("");
                 let brunnel = f.prop_str("brunnel").unwrap_or("");
 
-                // Drop ferry lines
                 if class == "ferry" {
                     continue;
                 }
-
                 if is_rail_class(class) {
-                    // Only keep rail that is visible.
                     if brunnel != "tunnel" {
-                        rail_feats.push(f.clone());
+                        rail_feats.push(f);
                     }
                     continue;
                 }
 
-                // Classify remaining road features as major or minor for hierarchical culling.
                 if matches!(
                     class,
                     "path" | "footway" | "pedestrian" | "cycleway" | "service" | "track" | "steps"
                 ) {
-                    minor_feats.push(f.clone());
+                    minor_feats.push(f);
                 } else {
-                    major_feats.push(f.clone());
+                    major_feats.push(f);
                 }
             }
 
-            // Major roads
-            if let Some((md, mk)) =
-                snapshot.build_layer("transportation", &major_feats, coord, &mut point_sink)
+            if let Some((mesh, mat_key)) =
+                snapshot.build_layer_refs("transportation", &major_feats, coord, &mut scratch)
             {
                 layer_meshes.push(LayerMeshPayload {
                     layer: "transportation".to_owned(),
-                    mesh: md.into_bevy_mesh(),
-                    mat_key: mk,
+                    mesh,
+                    mat_key,
                 });
             }
-            // Minor paths
-            if let Some((md, mk)) =
-                snapshot.build_layer("transportation", &minor_feats, coord, &mut point_sink)
+            if let Some((mesh, mat_key)) =
+                snapshot.build_layer_refs("transportation", &minor_feats, coord, &mut scratch)
             {
                 layer_meshes.push(LayerMeshPayload {
                     layer: "transportation_minor".to_owned(),
-                    mesh: md.into_bevy_mesh(),
-                    mat_key: mk,
+                    mesh,
+                    mat_key,
                 });
             }
-            // Above-ground rail
-            if let Some((md, mk)) =
-                snapshot.build_layer("transportation_rail", &rail_feats, coord, &mut point_sink)
+            if let Some((mesh, mat_key)) =
+                snapshot.build_layer_refs("transportation_rail", &rail_feats, coord, &mut scratch)
             {
                 layer_meshes.push(LayerMeshPayload {
                     layer: "transportation_rail".to_owned(),
-                    mesh: md.into_bevy_mesh(),
-                    mat_key: mk,
+                    mesh,
+                    mat_key,
                 });
             }
-        } else if let Some((mesh_data, mat_key)) =
-            snapshot.build_layer(&meta.name, &features, coord, &mut point_sink)
-        {
-            layer_meshes.push(LayerMeshPayload {
-                layer: meta.name.clone(),
-                mesh: mesh_data.into_bevy_mesh(),
-                mat_key,
-            });
+        } else {
+            let refs: Vec<&ParsedFeature> = features.iter().collect();
+            if let Some((mesh, mat_key)) =
+                snapshot.build_layer_refs(&meta.name, &refs, coord, &mut scratch)
+            {
+                layer_meshes.push(LayerMeshPayload {
+                    layer: meta.name.clone(),
+                    mesh,
+                    mat_key,
+                });
+            }
         }
     }
 
     Ok(TileRenderData {
         coord,
+        generation,
         layer_meshes,
         building_mesh,
-        building_proxies,
+        spatial_grid,
         mode: snapshot.mode.clone(),
     })
 }
