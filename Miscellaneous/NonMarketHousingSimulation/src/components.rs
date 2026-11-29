@@ -16,6 +16,23 @@ impl TileCoord {
     pub fn new(z: u8, x: u32, y: u32) -> Self {
         Self { z, x, y }
     }
+
+    #[allow(dead_code)]
+    pub fn parent(self) -> Option<Self> {
+        if self.z == 0 {
+            None
+        } else {
+            Some(Self::new(self.z - 1, self.x >> 1, self.y >> 1))
+        }
+    }
+
+    pub fn ancestor_at(self, z: u8) -> Self {
+        if z >= self.z {
+            return self;
+        }
+        let shift = (self.z - z).min(31);
+        Self::new(z, self.x >> shift, self.y >> shift)
+    }
 }
 
 impl std::fmt::Display for TileCoord {

@@ -11,6 +11,7 @@ use crate::components::{OwnershipTier, TileCoord};
 use crate::lot_database::BinTiers;
 use crate::mesher::{
     EarcutScratch, MeshData, append_geometry_to_mesh, append_geometry_to_mesh_2d,
+    append_tile_ground_quad,
 };
 use crate::plugin::{MapConfig, RenderMode};
 use crate::spatial_grid::{BuildingEntry, BuildingSpatialGrid, TileSpatialGrid};
@@ -70,14 +71,14 @@ impl FeatureRenderer for BuildingRenderer {
         &self,
         feature: &ParsedFeature,
         _layer: &str,
-        _coord: TileCoord,
+        coord: TileCoord,
         config: &MapConfig,
         mode: &RenderMode,
         color: [f32; 4],
         scratch: &mut EarcutScratch,
         out: &mut MeshData,
     ) -> bool {
-        let scale = config.tile_scale;
+        let scale = config.tile_scale_for_zoom(coord.z);
         let hs = config.height_scale;
         if *mode == RenderMode::Mode2D {
             append_geometry_to_mesh_2d(&feature.geometry, scale, 0.0, 0.0, color, scratch, out)
@@ -111,7 +112,7 @@ impl FeatureRenderer for FlatPolygonRenderer {
         &self,
         feature: &ParsedFeature,
         _layer: &str,
-        _coord: TileCoord,
+        coord: TileCoord,
         config: &MapConfig,
         mode: &RenderMode,
         color: [f32; 4],
@@ -119,20 +120,13 @@ impl FeatureRenderer for FlatPolygonRenderer {
         out: &mut MeshData,
     ) -> bool {
         // Z/Y offset is applied at the entity Transform level in loader.rs.
+        let scale = config.tile_scale_for_zoom(coord.z);
         if *mode == RenderMode::Mode2D {
-            append_geometry_to_mesh_2d(
-                &feature.geometry,
-                config.tile_scale,
-                0.0,
-                0.0,
-                color,
-                scratch,
-                out,
-            )
+            append_geometry_to_mesh_2d(&feature.geometry, scale, 0.0, 0.0, color, scratch, out)
         } else {
             append_geometry_to_mesh(
                 &feature.geometry,
-                config.tile_scale,
+                scale,
                 config.ground_y,
                 None,
                 0.0,
@@ -157,7 +151,7 @@ impl FeatureRenderer for LineRenderer {
         &self,
         feature: &ParsedFeature,
         _layer: &str,
-        _coord: TileCoord,
+        coord: TileCoord,
         config: &MapConfig,
         mode: &RenderMode,
         color: [f32; 4],
@@ -171,23 +165,17 @@ impl FeatureRenderer for LineRenderer {
             return false;
         }
 
+        let scale = config.tile_scale_for_zoom(coord.z);
         let width = self
             .width_override
-            .unwrap_or_else(|| road_class_width(class, config.tile_scale));
+            .map(|w| w * (scale / config.tile_scale.max(1e-6)))
+            .unwrap_or_else(|| road_class_width(class, scale));
         if *mode == RenderMode::Mode2D {
-            append_geometry_to_mesh_2d(
-                &feature.geometry,
-                config.tile_scale,
-                0.0,
-                width,
-                color,
-                scratch,
-                out,
-            )
+            append_geometry_to_mesh_2d(&feature.geometry, scale, 0.0, width, color, scratch, out)
         } else {
             append_geometry_to_mesh(
                 &feature.geometry,
-                config.tile_scale,
+                scale,
                 config.ground_y + 0.01,
                 None,
                 width,
@@ -212,7 +200,7 @@ impl FeatureRenderer for RailLineRenderer {
         &self,
         feature: &ParsedFeature,
         _layer: &str,
-        _coord: TileCoord,
+        coord: TileCoord,
         config: &MapConfig,
         mode: &RenderMode,
         color: [f32; 4],
@@ -226,22 +214,15 @@ impl FeatureRenderer for RailLineRenderer {
             return false;
         }
 
-        let width = road_class_width("rail", config.tile_scale);
+        let scale = config.tile_scale_for_zoom(coord.z);
+        let width = road_class_width("rail", scale);
         if *mode == RenderMode::Mode2D {
-            append_geometry_to_mesh_2d(
-                &feature.geometry,
-                config.tile_scale,
-                0.0,
-                width,
-                color,
-                scratch,
-                out,
-            )
+            append_geometry_to_mesh_2d(&feature.geometry, scale, 0.0, width, color, scratch, out)
         } else {
             // Slight y-lift so rail sits just above road surfaces in 3D without z-fighting.
             append_geometry_to_mesh(
                 &feature.geometry,
-                config.tile_scale,
+                scale,
                 config.ground_y + 0.02,
                 None,
                 width,
@@ -303,8 +284,27 @@ impl RendererSnapshot {
         if layer == "waterway" {
             return false;
         }
-        matches!(layer, "building" | "aeroway" | "transportation")
+        matches!(layer, "building" | "aeroway" | "transportation" | "ocean")
             || self.get_renderer(layer).is_some()
+    }
+
+    /// Builds a per-tile ground base quad sized for `coord.z` so land tiles have a
+    /// continuous surface underneath roads, parks, water, and buildings.
+    pub fn build_ground_layer(&self, coord: TileCoord) -> Mesh {
+        let is_2d = self.mode == RenderMode::Mode2D;
+        let scale = self.config.tile_scale_for_zoom(coord.z);
+        let plane = if is_2d { 0.0 } else { self.config.ground_y - 0.02 };
+        let color = if is_2d {
+            crate::style::layer_style("ground")
+                .color
+                .to_linear()
+                .to_f32_array()
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+        let mut md = MeshData::default();
+        append_tile_ground_quad(scale, plane, color, is_2d, &mut md);
+        md.into_bevy_mesh(is_2d, RenderAssetUsages::RENDER_WORLD, is_2d)
     }
 
     /// Merge all features in `features` of a non-building layer into a single GPU `Mesh`.
@@ -319,11 +319,19 @@ impl RendererSnapshot {
             return None;
         }
 
-        let renderer = self.get_renderer(layer)?;
+        let effective_layer = if layer == "ocean" { "water" } else { layer };
+        let renderer = self
+            .get_renderer(effective_layer)
+            .or_else(|| {
+                effective_layer
+                    .starts_with("transportation_")
+                    .then(|| self.get_renderer("transportation"))
+                    .flatten()
+            })?;
         let is_2d = self.mode == RenderMode::Mode2D;
 
         let color = if is_2d {
-            crate::style::layer_style(layer)
+            crate::style::layer_style(effective_layer)
                 .color
                 .to_linear()
                 .to_f32_array()
@@ -331,7 +339,7 @@ impl RendererSnapshot {
             [1.0, 1.0, 1.0, 1.0]
         };
 
-        let mat_key = format!("{layer}_{}", renderer.material_key());
+        let mat_key = format!("{effective_layer}_{}", renderer.material_key());
 
         let mut combined = MeshData::default();
         for feature in features {

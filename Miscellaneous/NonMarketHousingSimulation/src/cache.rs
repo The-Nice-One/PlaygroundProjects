@@ -191,32 +191,54 @@ impl TileLruCache {
     // LRU access
 
     /// Called when a tile finishes spawning on the main thread.
-    /// Returns `(evicted_lru_coord, replaced_existing_root)` so callers never leak entities.
-    pub fn finish_load(
+    /// Returns `(evicted_lru_coords, replaced_existing_root)` so callers never leak entities,
+    /// while refusing to evict tiles in `pinned`.
+    pub fn finish_load_pinned(
         &mut self,
         coord: TileCoord,
         root: Entity,
-    ) -> (Option<TileCoord>, Option<Entity>) {
+        pinned: &HashSet<TileCoord>,
+    ) -> (Vec<TileCoord>, Option<Entity>) {
         self.in_flight.remove(&coord);
 
         if self.loaded.contains(&coord) {
             self.order.retain(|c| *c != coord);
             self.order.push_back(coord);
             let old = self.roots.insert(coord, root);
-            return (None, old);
+            return (Vec::new(), old);
         }
 
         self.loaded.insert(coord);
         self.roots.insert(coord, root);
         self.order.push_back(coord);
 
-        if self.loaded.len() > self.max_tiles {
-            let evicted = self.order.pop_front().unwrap();
-            self.loaded.remove(&evicted);
-            (Some(evicted), None)
-        } else {
-            (None, None)
+        (self.evict_excess_unpinned(pinned), None)
+    }
+
+    /// Evicts oldest off-screen (non-`pinned`) loaded tiles while count exceeds `max_tiles`.
+    pub fn evict_excess_unpinned(&mut self, pinned: &HashSet<TileCoord>) -> Vec<TileCoord> {
+        let mut evicted = Vec::new();
+        while self.loaded.len() > self.max_tiles {
+            let Some(pos) = self.order.iter().position(|c| !pinned.contains(c)) else {
+                break;
+            };
+            if let Some(coord) = self.order.remove(pos) {
+                self.loaded.remove(&coord);
+                evicted.push(coord);
+            }
         }
+        evicted
+    }
+
+    #[allow(dead_code)]
+    pub fn finish_load(
+        &mut self,
+        coord: TileCoord,
+        root: Entity,
+    ) -> (Option<TileCoord>, Option<Entity>) {
+        let empty = HashSet::new();
+        let (mut evicted, replaced) = self.finish_load_pinned(coord, root, &empty);
+        (evicted.pop(), replaced)
     }
 
     /// Mark a tile as manually unloaded.
@@ -238,6 +260,14 @@ impl TileLruCache {
     }
 
     // Queries
+
+    /// Promotes `coord` to the most-recently-used back of `order` when already loaded.
+    pub fn touch(&mut self, coord: &TileCoord) {
+        if self.loaded.contains(coord) && self.order.back() != Some(coord) {
+            self.order.retain(|c| c != coord);
+            self.order.push_back(*coord);
+        }
+    }
 
     pub fn is_loaded(&self, coord: &TileCoord) -> bool {
         self.loaded.contains(coord)
@@ -306,5 +336,33 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(lru.generation(), g0 + 1);
         assert!(!lru.is_loaded(&c1));
+    }
+
+    #[test]
+    fn tile_lru_cache_pins_viewport_tiles_across_eviction() {
+        let mut lru = TileLruCache::new(2);
+        let c1 = TileCoord::new(14, 1, 1);
+        let c2 = TileCoord::new(14, 2, 2);
+        let c3 = TileCoord::new(14, 3, 3);
+        let c4 = TileCoord::new(14, 4, 4);
+
+        let mut pinned = HashSet::from([c1, c2]);
+        let (ev1, _) = lru.finish_load_pinned(c1, Entity::from_bits(1), &pinned);
+        let (ev2, _) = lru.finish_load_pinned(c2, Entity::from_bits(2), &pinned);
+        assert!(ev1.is_empty() && ev2.is_empty());
+
+        // Adding a 3rd tile while c1 and c2 are both pinned must retain all three without evicting pinned tiles.
+        pinned.insert(c3);
+        let (ev3, _) = lru.finish_load_pinned(c3, Entity::from_bits(3), &pinned);
+        assert!(ev3.is_empty());
+        assert!(lru.is_loaded(&c1) && lru.is_loaded(&c2) && lru.is_loaded(&c3));
+
+        // Unpinning c1 allows LRU eviction back down to capacity once a new tile arrives.
+        pinned.remove(&c1);
+        pinned.insert(c4);
+        let (ev4, _) = lru.finish_load_pinned(c4, Entity::from_bits(4), &pinned);
+        assert_eq!(ev4, vec![c1]);
+        assert!(!lru.is_loaded(&c1));
+        assert!(lru.is_loaded(&c2) && lru.is_loaded(&c3) && lru.is_loaded(&c4));
     }
 }

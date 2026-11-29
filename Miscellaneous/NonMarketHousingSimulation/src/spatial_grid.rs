@@ -1,7 +1,7 @@
 //! Per-tile uniform spatial grid for O(1) 2D/3D building picking, viewport box
 //! queries, in-place vertex color updates, and highlight mesh extraction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
@@ -293,10 +293,17 @@ impl BuildingSpatialGrid {
         self.tiles.clear();
     }
 
-    /// O(1) 2D building lookup at `world_pos` across all loaded tiles overlapping the point.
-    pub fn pick_2d(&self, world_pos: Vec2) -> Option<u32> {
+    /// O(1) 2D building lookup at `world_pos` across active loaded tiles overlapping the point.
+    pub fn pick_2d_in_tiles(
+        &self,
+        world_pos: Vec2,
+        active_tiles: Option<&HashSet<TileCoord>>,
+    ) -> Option<u32> {
         let mut best: Option<(u32, f32)> = None;
         for tile in self.tiles.values() {
+            if active_tiles.is_some_and(|set| !set.contains(&tile.coord)) {
+                continue;
+            }
             if let Some((bin, dist)) = tile.pick_2d_local(world_pos) {
                 if best.is_none_or(|(_, bd)| dist < bd) {
                     best = Some((bin, dist));
@@ -306,10 +313,23 @@ impl BuildingSpatialGrid {
         best.map(|(bin, _)| bin)
     }
 
-    /// O(1) 3D building ray pick via slab test + 2D DDA grid traversal.
-    pub fn pick_ray_3d(&self, ray: Ray3d) -> Option<u32> {
+    /// O(1) 2D building lookup across all loaded tiles overlapping `world_pos`.
+    #[allow(dead_code)]
+    pub fn pick_2d(&self, world_pos: Vec2) -> Option<u32> {
+        self.pick_2d_in_tiles(world_pos, None)
+    }
+
+    /// O(1) 3D building ray pick via slab test + 2D DDA grid traversal across active tiles.
+    pub fn pick_ray_3d_in_tiles(
+        &self,
+        ray: Ray3d,
+        active_tiles: Option<&HashSet<TileCoord>>,
+    ) -> Option<u32> {
         let mut best: Option<(u32, f32)> = None;
         for tile in self.tiles.values() {
+            if active_tiles.is_some_and(|set| !set.contains(&tile.coord)) {
+                continue;
+            }
             if let Some((bin, dist)) = tile.pick_ray_3d(ray) {
                 if best.is_none_or(|(_, bd)| dist < bd) {
                     best = Some((bin, dist));
@@ -317,6 +337,12 @@ impl BuildingSpatialGrid {
             }
         }
         best.map(|(bin, _)| bin)
+    }
+
+    /// O(1) 3D building ray pick via slab test + 2D DDA grid traversal.
+    #[allow(dead_code)]
+    pub fn pick_ray_3d(&self, ray: Ray3d) -> Option<u32> {
+        self.pick_ray_3d_in_tiles(ray, None)
     }
 
     /// Collects all unique BINs whose center projects inside the screen viewport rect `[min, max]`.
@@ -327,10 +353,14 @@ impl BuildingSpatialGrid {
         min: Vec2,
         max: Vec2,
         mode: RenderMode,
+        active_tiles: Option<&HashSet<TileCoord>>,
         out_bins: &mut Vec<u32>,
     ) {
         out_bins.clear();
         for tile in self.tiles.values() {
+            if active_tiles.is_some_and(|set| !set.contains(&tile.coord)) {
+                continue;
+            }
             // Coarse tile frustum check using the 4 corners of the tile bounds.
             let corners = [
                 tile.bounds_min,

@@ -11,14 +11,16 @@ use crate::interaction::SelectionMode;
 const CAMERA_2D_ROT_SPEED: f32 = 1.5;
 const CAMERA_2D_ZOOM_MULT: f32 = 5.0;
 const MIN_CAMERA_3D_DIST: f32 = 12.0;
-const MAX_CAMERA_3D_DIST: f32 = 600.0;
+pub const MAX_CAMERA_3D_DIST: f32 = 1100.0;
 
 #[derive(Resource)]
 pub struct CameraState {
     /// The point in world space the camera is orbiting.
     pub target: Vec3,
-    /// Last focus position where culling was calculated.
+    /// Last camera/focus position where culling was calculated.
     pub last_cull_pos: Vec3,
+    /// Last 2D zoom scale where culling was calculated.
+    pub last_cull_scale: f32,
     /// Current 2D camera rotation angle in radians, where 0 = north-up.
     pub angle_2d: f32,
     /// Saved 3D orbit offset from `target` across 2D/3D toggles.
@@ -30,6 +32,7 @@ impl Default for CameraState {
         Self {
             target: Vec3::ZERO,
             last_cull_pos: Vec3::splat(f32::MAX),
+            last_cull_scale: -1.0,
             angle_2d: 0.0,
             orbit_offset_3d: Vec3::new(0.0, 180.0, 120.0),
         }

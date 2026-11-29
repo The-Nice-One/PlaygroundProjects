@@ -30,7 +30,7 @@ use crate::plugin::{MapConfig, MapSimulationPlugin};
 
 /// Set to `true` locally to load tiles from `MBTILES_PATH` instead of the
 /// remote PMTiles URL.  See the README for setup instructions.
-pub const RUN_LOCAL: bool = false;
+pub const RUN_LOCAL: bool = true;
 
 const PMTILES_URL: &str = "https://content-spf.funguylabs.app/user-uploads/new-york.pmtiles";
 
@@ -52,7 +52,7 @@ impl Plugin for AppPlugin {
             zoom: 14,
             origin_x: 4822, // center of Manhattan at zoom 14
             origin_y: 6160,
-            lru_capacity: 25,
+            lru_capacity: 64,
             ..MapConfig::default()
         };
 

@@ -1,10 +1,11 @@
 //! Main MapSimulationPlugin registering systems, resources, and state.
 
+use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::ui::UiScale;
 
 use crate::building_panel::{
-    LodToggleFill, ToggleKnob, ToggleTrack, hide_building_panel_system, spawn_hud,
+    ToggleKnob, ToggleTrack, hide_building_panel_system, spawn_hud,
     update_building_panel_system, update_hud_system,
 };
 use crate::cache::{ColorMaterialCache, MaterialCache, RawTileCache, TileLruCache};
@@ -16,7 +17,8 @@ use crate::events::{
 use crate::interaction::{
     DragState, HoverState, SelectionMode, SelectionState, clear_selection_system,
     click_building_system, drag_selection_system, draw_selection_box_system, hover_building_system,
-    spawn_highlight_overlays, sync_building_highlights_system, toggle_selection_mode_system,
+    reset_overlay_entities_system, spawn_highlight_overlays, sync_building_highlights_system,
+    toggle_selection_mode_system,
 };
 use crate::loader::{
     ArcTileSource, TileQueue, TokioHandle, handle_load_events_system, process_loaded_tiles_system,
@@ -30,8 +32,9 @@ use crate::sim_budget::{
 };
 use crate::spatial_grid::BuildingSpatialGrid;
 use crate::streaming::{
-    CameraState, TileStreamDirty, camera_controller_2d_system, camera_controller_system,
-    camera_tile_streaming_system, cull_map_layers_system, request_initial_tiles,
+    ActiveTileView, BuildingsPickable, CameraState, MIN_STREAM_ZOOM, TileStreamDirty,
+    camera_controller_2d_system, camera_controller_system, camera_tile_streaming_system,
+    cull_map_layers_system, request_initial_tiles,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::tiles_source::PmTilesTileSource;
@@ -53,16 +56,6 @@ pub enum RenderMode {
     #[default]
     Mode3D,
     Mode2D,
-}
-
-#[derive(Resource, Clone, Reflect)]
-#[reflect(Resource)]
-pub struct LodOptimizationEnabled(pub bool);
-
-impl Default for LodOptimizationEnabled {
-    fn default() -> Self {
-        Self(true)
-    }
 }
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -92,6 +85,8 @@ pub struct MapConfig {
     pub zoom: u8,
     pub origin_x: u32,
     pub origin_y: u32,
+    pub source_min_zoom: u8,
+    pub source_max_zoom: u8,
 }
 
 impl Default for MapConfig {
@@ -101,21 +96,48 @@ impl Default for MapConfig {
             tile_scale: 0.02,
             height_scale: 0.0442,
             ground_y: 0.0,
-            lru_capacity: 25,
+            lru_capacity: 64,
             zoom: 14,
             origin_x: 0,
             origin_y: 0,
+            source_min_zoom: 10,
+            source_max_zoom: 14,
         }
     }
 }
 
 impl MapConfig {
-    /// World-space size of one square tile.
+    /// Spatial scale multiplier for tiles at zoom `z` relative to base `self.zoom`
+    /// (`1.0` at z14, `2.0` at z13, `4.0` at z12, `8.0` at z11, `16.0` at z10).
+    #[inline]
+    pub fn zoom_span(&self, z: u8) -> f32 {
+        if z <= self.zoom {
+            (1u64 << (self.zoom - z) as u32) as f32
+        } else {
+            1.0 / (1u64 << (z - self.zoom) as u32) as f32
+        }
+    }
+
+    /// Coordinate-space -> world-space multiplier for geometry inside a tile at zoom `z`.
+    #[inline]
+    pub fn tile_scale_for_zoom(&self, z: u8) -> f32 {
+        self.tile_scale * self.zoom_span(z)
+    }
+
+    /// World-space side length of one square tile at zoom `z`.
+    #[inline]
+    pub fn tile_world_size_for_zoom(&self, z: u8) -> f32 {
+        self.tile_size * self.zoom_span(z)
+    }
+
+    /// World-space size of one base square tile.
+    #[allow(dead_code)]
     pub fn tile_world_size(&self) -> f32 {
         self.tile_size
     }
 
     /// Origin tile as a `TileCoord`.
+    #[allow(dead_code)]
     pub fn origin_tile(&self) -> TileCoord {
         TileCoord::new(self.zoom, self.origin_x, self.origin_y)
     }
@@ -126,11 +148,23 @@ impl MapConfig {
         Vec2::new(off.x, off.z)
     }
 
-    /// World-space translation for a tile's root `Transform`.
+    /// World-space translation for a tile's root `Transform`, keeping coarse overview tiles
+    /// aligned with their child tiles at `self.zoom`.
     pub fn tile_world_offset(&self, coord: TileCoord) -> Vec3 {
-        let dx = (coord.x as i64 - self.origin_x as i64) as f32 * self.tile_size;
-        let dz = (coord.y as i64 - self.origin_y as i64) as f32 * self.tile_size;
+        let span = self.zoom_span(coord.z);
+        let dx =
+            (coord.x as f32 * span + 0.5 * (span - 1.0) - self.origin_x as f32) * self.tile_size;
+        let dz =
+            (coord.y as f32 * span + 0.5 * (span - 1.0) - self.origin_y as f32) * self.tile_size;
         Vec3::new(dx, 0.0, dz)
+    }
+
+    /// Maps ground-plane `(wx, wz)` world coordinates to slippy-map tile `(x, y)` indices at zoom `z`.
+    pub fn world_to_tile_xy(&self, wx: f32, wz: f32, z: u8) -> (i64, i64) {
+        let span = self.zoom_span(z) as f64;
+        let base_x = self.origin_x as f64 + (wx as f64 / self.tile_size as f64) + 0.5;
+        let base_y = self.origin_y as f64 + (wz as f64 / self.tile_size as f64) + 0.5;
+        ((base_x / span).floor() as i64, (base_y / span).floor() as i64)
     }
 }
 
@@ -161,18 +195,20 @@ impl Plugin for MapSimulationPlugin {
             .init_resource::<HoverState>()
             .init_resource::<SelectionMode>()
             .init_resource::<DragState>()
-            .init_resource::<LodOptimizationEnabled>()
             .init_resource::<MaterialCache>()
             .init_resource::<ColorMaterialCache>()
             .insert_resource(TileLruCache::new(self.config.lru_capacity))
             .insert_resource(RawTileCache::new(self.config.lru_capacity))
             .init_resource::<BuildingSpatialGrid>()
+            .init_resource::<ActiveTileView>()
+            .init_resource::<BuildingsPickable>()
             .init_resource::<TileStreamDirty>()
             .init_resource::<RendererRegistry>()
             .init_resource::<LotDatabase>()
             .init_resource::<BinTiers>()
             .init_resource::<SimulationBudget>()
             .init_resource::<HousingStats>()
+            .insert_resource(ClearColor(Color::srgb(0.08, 0.09, 0.12)))
             .insert_resource(GlobalAmbientLight {
                 color: Color::WHITE,
                 brightness: 200.0,
@@ -249,6 +285,11 @@ impl Plugin for MapSimulationPlugin {
                 .chain(),
         );
 
+        app.configure_sets(
+            Update,
+            PlaySet::Input.after(process_loaded_tiles_system),
+        );
+
         app.add_systems(
             Update,
             (
@@ -301,9 +342,14 @@ impl Plugin for MapSimulationPlugin {
         );
 
         app.add_systems(Update, toggle_render_mode);
-        app.add_systems(OnEnter(RenderMode::Mode2D), switch_to_2d);
-        app.add_systems(OnEnter(RenderMode::Mode3D), switch_to_3d);
-        app.add_systems(Update, update_lod_toggle_button_system);
+        app.add_systems(
+            OnEnter(RenderMode::Mode2D),
+            (switch_to_2d, reset_overlay_entities_system),
+        );
+        app.add_systems(
+            OnEnter(RenderMode::Mode3D),
+            (switch_to_3d, reset_overlay_entities_system),
+        );
     }
 }
 
@@ -353,6 +399,7 @@ fn setup_tile_source(
 fn poll_tile_source_load(
     mut commands: Commands,
     mut receiver: Option<ResMut<TileSourceReceiver>>,
+    mut config: ResMut<MapConfig>,
     mut stream_dirty: ResMut<TileStreamDirty>,
 ) {
     let Some(ref mut rx) = receiver else {
@@ -361,6 +408,14 @@ fn poll_tile_source_load(
     use tokio::sync::oneshot::error::TryRecvError;
     match rx.0.try_recv() {
         Ok(Ok(source)) => {
+            let (raw_min, raw_max) = source.0.zoom_bounds();
+            let clamped_min = raw_min.max(MIN_STREAM_ZOOM).min(config.zoom);
+            let clamped_max = raw_max.max(clamped_min).min(config.zoom);
+            config.source_min_zoom = clamped_min;
+            config.source_max_zoom = clamped_max;
+            info!(
+                "Tile source zoom bounds: header={raw_min}..={raw_max}, active={clamped_min}..={clamped_max}"
+            );
             commands.insert_resource(source);
             commands.remove_resource::<TileSourceReceiver>();
             stream_dirty.0 = true;
@@ -380,24 +435,29 @@ fn poll_tile_source_load(
 fn setup_renderer_registry(mut registry: ResMut<RendererRegistry>) {
     use crate::renderer::{BuildingRenderer, FlatPolygonRenderer, LineRenderer, RailLineRenderer};
     registry.register("building", BuildingRenderer);
-    registry.register(
+    for layer in [
         "transportation",
-        LineRenderer {
-            width_override: None,
-        },
-    );
+        "transportation_highway",
+        "transportation_arterial",
+        "transportation_local",
+        "transportation_minor",
+        "aeroway_runway",
+    ] {
+        registry.register(
+            layer,
+            LineRenderer {
+                width_override: None,
+            },
+        );
+    }
     registry.register("transportation_rail", RailLineRenderer);
+    registry.register("ground", FlatPolygonRenderer);
     registry.register("water", FlatPolygonRenderer);
+    registry.register("ocean", FlatPolygonRenderer);
     registry.register("landuse", FlatPolygonRenderer);
     registry.register("landcover", FlatPolygonRenderer);
     registry.register("park", FlatPolygonRenderer);
     registry.register("aeroway", FlatPolygonRenderer);
-    registry.register(
-        "aeroway_runway",
-        LineRenderer {
-            width_override: None,
-        },
-    );
 }
 
 // Updates the top-center toggle button appearance only when RenderMode changes or knob spawns.
@@ -425,24 +485,6 @@ fn update_toggle_button_system(
             node.left = Val::Auto;
             node.right = Val::Px(3.0);
         }
-    }
-}
-
-fn update_lod_toggle_button_system(
-    lod: Res<LodOptimizationEnabled>,
-    added_fills: Query<(), Added<LodToggleFill>>,
-    mut fill_q: Query<&mut BackgroundColor, With<LodToggleFill>>,
-) {
-    if !lod.is_changed() && added_fills.is_empty() {
-        return;
-    }
-    let enabled = lod.0;
-    for mut fill in &mut fill_q {
-        fill.0 = if enabled {
-            Color::WHITE
-        } else {
-            Color::srgba(0.0, 0.0, 0.0, 0.0)
-        };
     }
 }
 
@@ -571,6 +613,14 @@ fn switch_to_3d(
     commands.spawn((
         Camera3d::default(),
         Transform::from_translation(state.target + offset).looking_at(state.target, Vec3::Y),
+        DistanceFog {
+            color: Color::srgb(0.08, 0.09, 0.12),
+            falloff: FogFalloff::Linear {
+                start: 340.0,
+                end: 640.0,
+            },
+            ..default()
+        },
         MapCamera3d,
     ));
     reset_tiles_for_mode_switch(

@@ -28,11 +28,22 @@ pub fn tier_srgb_color(tier: u8) -> Color {
 }
 
 /// Returns a boosted highlight `Color` for hover or selection overlays.
+/// 2D uses an additive lightness lift so light sand market buildings stand out clearly
+/// without PBR emissive glow; edit the lift values here to tune contrast.
 pub fn highlight_color(base: Color, is_selected: bool) -> Color {
     let mut hsla: Hsla = base.into();
-    hsla.saturation = (hsla.saturation * 1.5).min(1.0);
+    hsla.saturation = (hsla.saturation * 1.55).min(1.0);
     let l_bump = if is_selected { 1.3 } else { 1.15 };
     hsla.lightness = (hsla.lightness * l_bump).min(1.0);
+    hsla.into()
+}
+
+/// Higher-contrast unlit 2D variant so pale buildings pop noticeably over tile layers.
+pub fn highlight_color_2d(base: Color, is_selected: bool) -> Color {
+    let mut hsla: Hsla = base.into();
+    hsla.saturation = (hsla.saturation * 1.65).min(1.0);
+    let l_add = if is_selected { 0.24 } else { 0.16 };
+    hsla.lightness = (hsla.lightness + l_add).clamp(0.0, 0.96);
     hsla.into()
 }
 
@@ -85,9 +96,11 @@ pub fn highlight_material_3d(base: Color, is_selected: bool) -> StandardMaterial
 }
 
 /// Highlight 2D material for hovered, selected, or mass-dragged overlays.
+/// Uses `AlphaMode2d::Blend` (the default) so `Transparent2d` depth-sorts overlays
+/// by `Transform.translation.z` cleanly above `z = 6.0` buildings.
 pub fn highlight_material_2d(base: Color, is_selected: bool) -> ColorMaterial {
     ColorMaterial {
-        color: highlight_color(base, is_selected),
+        color: highlight_color_2d(base, is_selected),
         ..default()
     }
 }

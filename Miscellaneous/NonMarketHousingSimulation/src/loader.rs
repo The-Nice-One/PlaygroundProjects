@@ -6,23 +6,29 @@ use flate2::bufread::GzDecoder;
 use mvt_reader::Reader;
 use std::collections::VecDeque;
 use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::building_colors::{MAT_BUILDING_UNIFIED, unified_building_material};
 use crate::cache::{ColorMaterialCache, MaterialCache, RawTileCache, TileLruCache};
-use crate::components::{MapLayer, TileCoord, TileRoot};
+use crate::components::{MapCamera2d, MapCamera3d, MapLayer, TileCoord, TileRoot};
 use crate::events::{LoadTileEvent, UnloadTileEvent};
 use crate::lot_database::BinTiers;
 use crate::mesher::EarcutScratch;
 use crate::plugin::{MapConfig, RenderMode};
 use crate::renderer::{RendererRegistry, RendererSnapshot, is_rail_class};
 use crate::spatial_grid::{BuildingSpatialGrid, TileSpatialGrid};
+use crate::streaming::{ActiveTileView, TileStreamDirty};
 use crate::style::layer_style;
 use crate::types::{ParsedFeature, convert_mvt_value};
 
 /// Dyn-compatible tile source — uses `Pin<Box<dyn Future>>` instead of `async fn`
 /// so the trait can be object-safe.
 pub trait TileSource: Send + Sync + 'static {
+    fn zoom_bounds(&self) -> (u8, u8) {
+        (14, 14)
+    }
+
     fn get_tile(
         &self,
         z: u8,
@@ -122,7 +128,10 @@ pub fn handle_load_events_system(
     bin_tiers: Res<BinTiers>,
     mode: Res<State<RenderMode>>,
     mut cache: ResMut<TileLruCache>,
-    camera_q: Query<&GlobalTransform, Or<(With<Camera3d>, With<Camera2d>)>>,
+    camera_q: Query<
+        (&GlobalTransform, Option<&MapCamera2d>),
+        Or<(With<MapCamera3d>, With<MapCamera2d>)>,
+    >,
 ) {
     let Some(source) = source else {
         return;
@@ -143,8 +152,13 @@ pub fn handle_load_events_system(
 
     let snapshot = registry.snapshot(config.clone(), bin_tiers.clone(), mode.get().clone());
 
-    if let Ok(cam_tf) = camera_q.single() {
-        let cam_xz = Vec2::new(cam_tf.translation().x, cam_tf.translation().z);
+    if let Ok((cam_tf, is_2d)) = camera_q.single() {
+        let c = cam_tf.translation();
+        let cam_xz = if is_2d.is_some() {
+            Vec2::new(c.x, -c.y)
+        } else {
+            Vec2::new(c.x, c.z)
+        };
         for (coord, _, dist) in &mut requests {
             *dist = cam_xz.distance(config.tile_world_xz(*coord));
         }
@@ -210,6 +224,8 @@ pub fn process_loaded_tiles_system(
     queue: Res<TileQueue>,
     config: Res<MapConfig>,
     mode: Res<State<RenderMode>>,
+    active_view: Res<ActiveTileView>,
+    mut stream_dirty: ResMut<TileStreamDirty>,
     mut cache: ResMut<TileLruCache>,
     mut spatial_grid: ResMut<BuildingSpatialGrid>,
     mut mat_cache: ResMut<MaterialCache>,
@@ -243,6 +259,7 @@ pub fn process_loaded_tiles_system(
         let mut data = match outcome {
             TileLoadOutcome::Empty { coord, generation } => {
                 cache.mark_empty(coord, generation);
+                stream_dirty.0 = true;
                 continue;
             }
             TileLoadOutcome::Failed { coord, generation } => {
@@ -266,8 +283,22 @@ pub fn process_loaded_tiles_system(
         entity_budget = entity_budget.saturating_sub(estimated);
 
         let coord = data.coord;
-        let offset = BuildingSpatialGrid::tile_origin_for_mode(&config, coord, mode.get().clone());
+        let is_2d = *mode.get() == RenderMode::Mode2D;
+        let mut offset = BuildingSpatialGrid::tile_origin_for_mode(&config, coord, mode.get().clone());
+        let zoom_depth_steps = (config.zoom as i32 - coord.z as i32).max(0) as f32;
+        if is_2d {
+            // Coarse fallback tiles sit strictly underneath higher-zoom child tiles.
+            offset.z -= zoom_depth_steps * 10.0;
+        } else {
+            offset.y -= zoom_depth_steps * 0.25;
+        }
         let tile_tf = Transform::from_translation(offset);
+        let root_vis = if active_view.visible_set.is_empty() || active_view.visible_set.contains(&coord)
+        {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
 
         let root_entity = commands
             .spawn((
@@ -275,23 +306,24 @@ pub fn process_loaded_tiles_system(
                 coord,
                 tile_tf,
                 GlobalTransform::from(tile_tf),
-                Visibility::default(),
+                root_vis,
                 InheritedVisibility::default(),
             ))
             .id();
 
-        let (evicted, replaced) = cache.finish_load(coord, root_entity);
+        let (evicted, replaced) =
+            cache.finish_load_pinned(coord, root_entity, &active_view.pinned);
+        stream_dirty.0 = true;
         if let Some(old_root) = replaced {
             commands.entity(old_root).despawn();
         }
-        if let Some(evicted_coord) = evicted {
+        for evicted_coord in evicted {
             unload_ev.write(UnloadTileEvent {
                 coord: evicted_coord,
             });
         }
 
         let mut building_mesh_handle: Handle<Mesh> = Handle::default();
-        let is_2d = *mode.get() == RenderMode::Mode2D;
 
         commands.entity(root_entity).with_children(|parent| {
             if is_2d {
@@ -304,14 +336,17 @@ pub fn process_loaded_tiles_system(
 
                 for payload in data.layer_meshes {
                     let z = match payload.layer.as_str() {
+                        "ground" => 0.5,
                         "landcover" => 1.0,
                         "landuse" => 2.0,
                         "park" => 3.0,
-                        "water" | "waterway" => 4.0,
+                        "water" => 4.0,
                         "aeroway" => 4.5,
                         "aeroway_runway" => 4.6,
-                        "transportation" => 5.0,
-                        "transportation_minor" => 5.1,
+                        "transportation_minor" => 5.0,
+                        "transportation_local" => 5.1,
+                        "transportation_arterial" | "transportation" => 5.2,
+                        "transportation_highway" => 5.3,
                         "transportation_rail" => 5.5,
                         _ => 0.0,
                     };
@@ -347,14 +382,16 @@ pub fn process_loaded_tiles_system(
                         style.into_material()
                     });
                     let y_nudge = match payload.layer.as_str() {
-                        "landcover" => 0.00,
+                        "ground" | "landcover" => 0.00,
                         "landuse" => 0.02,
                         "park" => 0.04,
                         "aeroway" => 0.05,
-                        "water" | "waterway" => 0.06,
+                        "water" => 0.06,
                         "aeroway_runway" => 0.07,
-                        "transportation" => 0.08,
-                        "transportation_minor" => 0.09,
+                        "transportation_minor" => 0.075,
+                        "transportation_local" => 0.08,
+                        "transportation_arterial" | "transportation" => 0.085,
+                        "transportation_highway" => 0.09,
                         "transportation_rail" => 0.10,
                         _ => 0.00,
                     };
@@ -431,10 +468,21 @@ fn decode_mesh_tile(
     mvt_bytes: &[u8],
     snapshot: &RendererSnapshot,
 ) -> Result<TileRenderData, String> {
+    static LOGGED_TILES: AtomicUsize = AtomicUsize::new(0);
+    let log_layers = LOGGED_TILES.fetch_add(1, Ordering::Relaxed) < 4;
+
     let reader = Reader::new(mvt_bytes.to_vec()).map_err(|e| format!("mvt: {e}"))?;
     let layer_meta = reader
         .get_layer_metadata()
         .map_err(|e| format!("meta: {e}"))?;
+
+    if log_layers {
+        let names: Vec<String> = layer_meta
+            .iter()
+            .map(|m| format!("{}:{}", m.name, m.feature_count))
+            .collect();
+        info!("Decoded tile {coord} ({} B MVT): [{}]", mvt_bytes.len(), names.join(", "));
+    }
 
     let mut layer_meshes = Vec::new();
     let mut building_mesh = None;
@@ -445,10 +493,12 @@ fn decode_mesh_tile(
         Vec::new(),
     );
     let mut scratch = EarcutScratch::default();
+    let mut has_land_features = false;
 
     for meta in layer_meta {
-        // Skip parsing features and property maps for unrendered layers (poi, housenumber, etc.).
-        if !snapshot.wants_layer(&meta.name) {
+        // Skip parsing features and property maps for unrendered layers (poi, housenumber, waterway, etc.),
+        // and skip buildings completely on coarse overview tiles (z <= 12).
+        if !snapshot.wants_layer(&meta.name) || (meta.name == "building" && coord.z < 13) {
             continue;
         }
 
@@ -473,6 +523,9 @@ fn decode_mesh_tile(
         if meta.name == "building" {
             let (mesh, grid) =
                 snapshot.build_building_layer_unified(&features, coord, &mut scratch);
+            if mesh.is_some() {
+                has_land_features = true;
+            }
             building_mesh = mesh;
             spatial_grid = grid;
         } else if meta.name == "aeroway" {
@@ -491,6 +544,7 @@ fn decode_mesh_tile(
             if let Some((mesh, mat_key)) =
                 snapshot.build_layer_refs("aeroway", &other, coord, &mut scratch)
             {
+                has_land_features = true;
                 layer_meshes.push(LayerMeshPayload {
                     layer: "aeroway".to_owned(),
                     mesh,
@@ -500,6 +554,7 @@ fn decode_mesh_tile(
             if let Some((mesh, mat_key)) =
                 snapshot.build_layer_refs("aeroway_runway", &runways, coord, &mut scratch)
             {
+                has_land_features = true;
                 layer_meshes.push(LayerMeshPayload {
                     layer: "aeroway_runway".to_owned(),
                     mesh,
@@ -507,8 +562,10 @@ fn decode_mesh_tile(
                 });
             }
         } else if meta.name == "transportation" {
+            let mut highway_feats: Vec<&ParsedFeature> = Vec::new();
+            let mut arterial_feats: Vec<&ParsedFeature> = Vec::new();
+            let mut local_feats: Vec<&ParsedFeature> = Vec::new();
             let mut minor_feats: Vec<&ParsedFeature> = Vec::new();
-            let mut major_feats: Vec<&ParsedFeature> = Vec::new();
             let mut rail_feats: Vec<&ParsedFeature> = Vec::new();
 
             for f in &features {
@@ -525,55 +582,80 @@ fn decode_mesh_tile(
                     continue;
                 }
 
-                if matches!(
-                    class,
-                    "path" | "footway" | "pedestrian" | "cycleway" | "service" | "track" | "steps"
-                ) {
-                    minor_feats.push(f);
-                } else {
-                    major_feats.push(f);
+                let is_ramp = f.prop_f32("ramp").unwrap_or(0.0) >= 0.5;
+                match class {
+                    "motorway" | "trunk" | "primary" => {
+                        if is_ramp {
+                            arterial_feats.push(f);
+                        } else {
+                            highway_feats.push(f);
+                        }
+                    }
+                    "secondary" | "tertiary" | "busway" | "bus_guideway" => {
+                        arterial_feats.push(f);
+                    }
+                    "service" | "path" | "footway" | "pedestrian" | "cycleway" | "track"
+                    | "steps" | "bridleway" | "pier" | "bridge" | "platform" | "raceway" => {
+                        minor_feats.push(f);
+                    }
+                    _ => {
+                        // OpenMapTiles maps residential/unclassified/living_street to class="minor".
+                        local_feats.push(f);
+                    }
                 }
             }
 
-            if let Some((mesh, mat_key)) =
-                snapshot.build_layer_refs("transportation", &major_feats, coord, &mut scratch)
-            {
-                layer_meshes.push(LayerMeshPayload {
-                    layer: "transportation".to_owned(),
-                    mesh,
-                    mat_key,
-                });
-            }
-            if let Some((mesh, mat_key)) =
-                snapshot.build_layer_refs("transportation", &minor_feats, coord, &mut scratch)
-            {
-                layer_meshes.push(LayerMeshPayload {
-                    layer: "transportation_minor".to_owned(),
-                    mesh,
-                    mat_key,
-                });
-            }
-            if let Some((mesh, mat_key)) =
-                snapshot.build_layer_refs("transportation_rail", &rail_feats, coord, &mut scratch)
-            {
-                layer_meshes.push(LayerMeshPayload {
-                    layer: "transportation_rail".to_owned(),
-                    mesh,
-                    mat_key,
-                });
+            for (sub_layer, list) in [
+                ("transportation_highway", &highway_feats),
+                ("transportation_arterial", &arterial_feats),
+                ("transportation_local", &local_feats),
+                ("transportation_minor", &minor_feats),
+                ("transportation_rail", &rail_feats),
+            ] {
+                if let Some((mesh, mat_key)) =
+                    snapshot.build_layer_refs(sub_layer, list, coord, &mut scratch)
+                {
+                    has_land_features = true;
+                    layer_meshes.push(LayerMeshPayload {
+                        layer: sub_layer.to_owned(),
+                        mesh,
+                        mat_key,
+                    });
+                }
             }
         } else {
+            let normalized = if meta.name == "ocean" {
+                "water"
+            } else {
+                meta.name.as_str()
+            };
             let refs: Vec<&ParsedFeature> = features.iter().collect();
             if let Some((mesh, mat_key)) =
-                snapshot.build_layer_refs(&meta.name, &refs, coord, &mut scratch)
+                snapshot.build_layer_refs(normalized, &refs, coord, &mut scratch)
             {
+                if normalized != "water" {
+                    has_land_features = true;
+                }
                 layer_meshes.push(LayerMeshPayload {
-                    layer: meta.name.clone(),
+                    layer: normalized.to_owned(),
                     mesh,
                     mat_key,
                 });
             }
         }
+    }
+
+    // Add a ground base quad underneath land/city tiles so gaps between blocks/streets
+    // don't show empty void, while pure-ocean tiles remain water/clear.
+    if has_land_features {
+        layer_meshes.insert(
+            0,
+            LayerMeshPayload {
+                layer: "ground".to_owned(),
+                mesh: snapshot.build_ground_layer(coord),
+                mat_key: "ground_flat".to_owned(),
+            },
+        );
     }
 
     Ok(TileRenderData {

@@ -11,7 +11,7 @@ use crate::events::{
 };
 use crate::interaction::{SelectionBoxUi, SelectionMode};
 use crate::lot_database::LotDatabase;
-use crate::plugin::{LodOptimizationEnabled, RenderMode};
+use crate::plugin::RenderMode;
 use crate::sim_budget::{HousingStats, SimulationBudget};
 
 const PANEL_BG: Color = Color::srgba(0.05, 0.05, 0.12, 0.88);
@@ -58,14 +58,6 @@ pub struct ToggleTrack;
 #[derive(Component)]
 pub struct ToggleKnob;
 #[derive(Component)]
-pub struct LodToggleButton;
-#[derive(Component)]
-pub struct LodToggleBox;
-#[derive(Component)]
-pub struct LodToggleFill;
-#[derive(Component)]
-pub struct LodToggleLabel;
-#[derive(Component)]
 pub struct ViewSourceButton;
 
 // Panel systems
@@ -106,11 +98,7 @@ pub fn hide_building_panel_system(
 
 // HUD
 
-pub fn spawn_hud(
-    mut commands: Commands,
-    mode: Res<SelectionMode>,
-    lod: Res<LodOptimizationEnabled>,
-) {
+pub fn spawn_hud(mut commands: Commands, mode: Res<SelectionMode>) {
     // Selection box UI when dragging
     commands.spawn((
         Node {
@@ -204,18 +192,17 @@ pub fn spawn_hud(
             }
         });
 
-    // render mode toggle and LOD checkbox in top center
+    // Render mode toggle pill in top center
     commands
         .spawn((Node {
             position_type: PositionType::Absolute,
             top: Val::Px(12.0),
             left: Val::Percent(50.0),
-            margin: UiRect::left(Val::Px(-104.0)),
-            width: Val::Px(208.0),
+            margin: UiRect::left(Val::Px(-56.0)),
+            width: Val::Px(112.0),
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
             justify_content: JustifyContent::Center,
-            column_gap: Val::Px(8.0),
             ..default()
         },))
         .with_children(|top| {
@@ -277,62 +264,6 @@ pub fn spawn_hud(
                         ..default()
                     },
                     TextColor(Color::WHITE),
-                ));
-            });
-
-            top.spawn((
-                Button,
-                Node {
-                    width: Val::Px(64.0),
-                    height: Val::Px(30.0),
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::Center,
-                    padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
-                    border_radius: BorderRadius::all(Val::Px(8.0)),
-                    ..default()
-                },
-                LodToggleButton,
-                BackgroundColor(PANEL_BG),
-            ))
-            .observe(on_toggle_lod_clicked)
-            .with_children(|bp| {
-                bp.spawn((
-                    Node {
-                        width: Val::Px(16.0),
-                        height: Val::Px(16.0),
-                        margin: UiRect::right(Val::Px(5.0)),
-                        align_items: AlignItems::Center,
-                        justify_content: JustifyContent::Center,
-                        border_radius: BorderRadius::all(Val::Px(5.0)),
-                        ..default()
-                    },
-                    LodToggleBox,
-                    BackgroundColor(Color::srgba(0.22, 0.22, 0.30, 0.98)),
-                ))
-                .with_children(|box_node| {
-                    box_node.spawn((
-                        Node {
-                            width: Val::Px(10.0),
-                            height: Val::Px(10.0),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
-                            ..default()
-                        },
-                        LodToggleFill,
-                        BackgroundColor(if lod.0 {
-                            Color::WHITE
-                        } else {
-                            Color::srgba(0.0, 0.0, 0.0, 0.0)
-                        }),
-                    ));
-                });
-                bp.spawn((
-                    Text::new("LOD"),
-                    TextFont {
-                        font_size: FontSize::Px(12.0),
-                        ..default()
-                    },
-                    TextColor(Color::WHITE),
-                    LodToggleLabel,
                 ));
             });
         });
@@ -736,10 +667,6 @@ fn on_toggle_mode_clicked(
         RenderMode::Mode3D => RenderMode::Mode2D,
         RenderMode::Mode2D => RenderMode::Mode3D,
     });
-}
-
-fn on_toggle_lod_clicked(_activate: On<Activate>, mut lod: ResMut<LodOptimizationEnabled>) {
-    lod.0 = !lod.0;
 }
 
 fn on_view_source_clicked(_activate: On<Activate>) {

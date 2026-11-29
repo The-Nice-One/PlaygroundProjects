@@ -277,6 +277,42 @@ pub fn append_flat_multipolygon_2d(
     }
 }
 
+/// Appends a tile-sized ground quad centered at `(0, 0)` covering `[-TILE_HALF * scale, +TILE_HALF * scale]`
+/// so land tiles have a continuous base surface underneath roads, parks, water, and buildings.
+pub fn append_tile_ground_quad(
+    scale: f32,
+    plane_val: f32,
+    color: [f32; 4],
+    is_2d: bool,
+    out: &mut MeshData,
+) {
+    let half = TILE_HALF * scale;
+    let base = out.positions.len() as u32;
+    if is_2d {
+        out.positions.extend_from_slice(&[
+            [-half, -half, plane_val],
+            [half, -half, plane_val],
+            [half, half, plane_val],
+            [-half, half, plane_val],
+        ]);
+        out.normals.extend_from_slice(&[[0.0, 0.0, 1.0]; 4]);
+        out.colors.extend_from_slice(&[color; 4]);
+        out.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    } else {
+        out.positions.extend_from_slice(&[
+            [-half, plane_val, -half],
+            [half, plane_val, -half],
+            [half, plane_val, half],
+            [-half, plane_val, half],
+        ]);
+        out.normals.extend_from_slice(&[[0.0, 1.0, 0.0]; 4]);
+        out.colors.extend_from_slice(&[color; 4]);
+        out.indices
+            .extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+    }
+}
+
 // Extruded polygon for buildings
 
 pub fn append_extruded_polygon(
@@ -647,5 +683,78 @@ mod tests {
             mesh.attribute(Mesh::ATTRIBUTE_COLOR),
             Some(VertexAttributeValues::Unorm8x4(_))
         ));
+    }
+
+    #[test]
+    fn ground_quad_spans_full_tile_with_plus_z_in_2d_and_plus_y_in_3d() {
+        let mut out_3d = MeshData::default();
+        let col = [0.11, 0.12, 0.15, 1.0];
+        // Simulated z=12 scale (0.02 * 4 = 0.08 -> half = 2048 * 0.08 = 163.84)
+        append_tile_ground_quad(0.08, -0.02, col, false, &mut out_3d);
+        assert_eq!(out_3d.positions.len(), 4);
+        assert_tri_normal_direction(&out_3d, Vec3::Y);
+        let max_x = out_3d.positions.iter().map(|p| p[0]).fold(0.0f32, f32::max);
+        assert!((max_x - 163.84).abs() < 1e-2);
+        assert!(out_3d.positions.iter().all(|p| (p[1] - (-0.02)).abs() < 1e-5));
+
+        let mut out_2d = MeshData::default();
+        append_tile_ground_quad(0.02, 0.5, col, true, &mut out_2d);
+        assert_eq!(out_2d.positions.len(), 4);
+        assert_tri_normal_direction(&out_2d, Vec3::Z);
+        let max_2d_x = out_2d.positions.iter().map(|p| p[0]).fold(0.0f32, f32::max);
+        assert!((max_2d_x - 40.96).abs() < 1e-2);
+        assert!(out_2d.positions.iter().all(|p| (p[2] - 0.5).abs() < 1e-5));
+    }
+
+    #[test]
+    fn multi_hole_coastline_water_polygon_triangulates_2d_and_3d() {
+        let exterior = LineString::from(vec![
+            Coord { x: 0.0, y: 0.0 },
+            Coord { x: 4096.0, y: 0.0 },
+            Coord { x: 4096.0, y: 4096.0 },
+            Coord { x: 0.0, y: 4096.0 },
+            Coord { x: 0.0, y: 0.0 },
+        ]);
+        let island_a = LineString::from(vec![
+            Coord { x: 500.0, y: 500.0 },
+            Coord { x: 500.0, y: 1500.0 },
+            Coord { x: 1500.0, y: 1500.0 },
+            Coord { x: 1500.0, y: 500.0 },
+            Coord { x: 500.0, y: 500.0 },
+        ]);
+        let island_b = LineString::from(vec![
+            Coord { x: 2400.0, y: 2400.0 },
+            Coord { x: 2400.0, y: 3400.0 },
+            Coord { x: 3400.0, y: 3400.0 },
+            Coord { x: 3400.0, y: 2400.0 },
+            Coord { x: 2400.0, y: 2400.0 },
+        ]);
+        let water_poly = Polygon::new(exterior, vec![island_a, island_b]);
+        let mut scratch = EarcutScratch::default();
+
+        let mut out_3d = MeshData::default();
+        append_flat_polygon(&water_poly, 0.02, 0.06, [0.38, 0.68, 0.92, 1.0], &mut scratch, &mut out_3d);
+        assert!(!out_3d.indices.is_empty());
+        assert_tri_normal_direction(&out_3d, Vec3::Y);
+
+        let mut out_2d = MeshData::default();
+        append_flat_polygon_2d(&water_poly, 0.02, 4.0, [0.38, 0.68, 0.92, 1.0], &mut scratch, &mut out_2d);
+        assert!(!out_2d.indices.is_empty());
+        assert_tri_normal_direction(&out_2d, Vec3::Z);
+
+        // Ensure no triangulated 2D triangle centroid lands inside either cutout island hole.
+        for tri in out_2d.indices.chunks_exact(3) {
+            let a = Vec3::from(out_2d.positions[tri[0] as usize]);
+            let b = Vec3::from(out_2d.positions[tri[1] as usize]);
+            let c = Vec3::from(out_2d.positions[tri[2] as usize]);
+            let cx = (a.x + b.x + c.x) / 3.0;
+            let cy = (a.y + b.y + c.y) / 3.0;
+            // Reverse mvt_to_world_2d: world_x = (x - 2048) * 0.02, world_y = (2048 - y) * 0.02
+            let mx = cx / 0.02 + 2048.0;
+            let my = 2048.0 - cy / 0.02;
+            let in_island_a = mx > 510.0 && mx < 1490.0 && my > 510.0 && my < 1490.0;
+            let in_island_b = mx > 2410.0 && mx < 3390.0 && my > 2410.0 && my < 3390.0;
+            assert!(!in_island_a && !in_island_b, "triangle centroid leaked into island ({mx}, {my})");
+        }
     }
 }
