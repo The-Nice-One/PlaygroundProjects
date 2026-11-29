@@ -34,7 +34,7 @@ use crate::spatial_grid::BuildingSpatialGrid;
 use crate::streaming::{
     ActiveTileView, BuildingsPickable, CameraState, MIN_STREAM_ZOOM, TileStreamDirty,
     camera_controller_2d_system, camera_controller_system, camera_tile_streaming_system,
-    cull_map_layers_system, request_initial_tiles,
+    cull_map_layers_system, fog_bounds_for_distance, request_initial_tiles,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::tiles_source::PmTilesTileSource;
@@ -96,7 +96,7 @@ impl Default for MapConfig {
             tile_scale: 0.02,
             height_scale: 0.0442,
             ground_y: 0.0,
-            lru_capacity: 64,
+            lru_capacity: 256,
             zoom: 14,
             origin_x: 0,
             origin_y: 0,
@@ -287,7 +287,7 @@ impl Plugin for MapSimulationPlugin {
 
         app.configure_sets(
             Update,
-            PlaySet::Input.after(process_loaded_tiles_system),
+            PlaySet::Input.after(cull_map_layers_system),
         );
 
         app.add_systems(
@@ -610,14 +610,20 @@ fn switch_to_3d(
     } else {
         Vec3::new(0.0, 180.0, 120.0)
     };
+    let (fog_start, fog_end) = fog_bounds_for_distance(offset.length());
     commands.spawn((
         Camera3d::default(),
+        Projection::Perspective(PerspectiveProjection {
+            near: 0.25,
+            far: 4000.0,
+            ..default()
+        }),
         Transform::from_translation(state.target + offset).looking_at(state.target, Vec3::Y),
         DistanceFog {
             color: Color::srgb(0.08, 0.09, 0.12),
             falloff: FogFalloff::Linear {
-                start: 340.0,
-                end: 640.0,
+                start: fog_start,
+                end: fog_end,
             },
             ..default()
         },

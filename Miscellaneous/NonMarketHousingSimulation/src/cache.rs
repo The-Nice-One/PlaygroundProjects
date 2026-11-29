@@ -280,11 +280,15 @@ impl TileLruCache {
     pub fn is_empty_tile(&self, coord: &TileCoord) -> bool {
         self.empty.contains(coord)
     }
+
+    pub fn iter_loaded(&self) -> impl Iterator<Item = &TileCoord> {
+        self.loaded.iter()
+    }
 }
 
 impl Default for TileLruCache {
     fn default() -> Self {
-        Self::new(64)
+        Self::new(256)
     }
 }
 

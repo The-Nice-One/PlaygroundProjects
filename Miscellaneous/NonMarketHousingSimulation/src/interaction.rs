@@ -22,7 +22,7 @@ use crate::lot_database::LotDatabase;
 use crate::plugin::RenderMode;
 use crate::sim_budget::SimulationBudget;
 use crate::spatial_grid::BuildingSpatialGrid;
-use crate::streaming::{ActiveTileView, BuildingsPickable};
+use crate::streaming::BuildingsPickable;
 
 // Selection state
 
@@ -122,13 +122,12 @@ pub fn hover_building_system(
         ),
     >,
     spatial_grid: Res<BuildingSpatialGrid>,
-    active_view: Res<ActiveTileView>,
     pickable: Res<BuildingsPickable>,
     ui_hover: UiHoverCheck,
     mut hover: ResMut<HoverState>,
     mut last_cursor: Local<Option<Vec2>>,
 ) {
-    if !pickable.0 {
+    if !pickable.any() {
         if hover.hovered_bin.is_some() {
             hover.hovered_bin = None;
         }
@@ -162,7 +161,6 @@ pub fn hover_building_system(
     if *last_cursor == Some(cursor_screen)
         && camera_changed.is_empty()
         && !spatial_grid.is_changed()
-        && !active_view.is_changed()
         && !pickable.is_changed()
     {
         return;
@@ -179,7 +177,7 @@ pub fn hover_building_system(
         cam_tf,
         is_2d.is_some(),
         &spatial_grid,
-        &active_view.visible_target,
+        &pickable.tiles,
     );
     if hover.hovered_bin != hit {
         hover.hovered_bin = hit;
@@ -205,7 +203,6 @@ pub fn click_building_system(
         Or<(With<MapCamera3d>, With<MapCamera2d>)>,
     >,
     spatial_grid: Res<BuildingSpatialGrid>,
-    active_view: Res<ActiveTileView>,
     pickable: Res<BuildingsPickable>,
     ui_hover: UiHoverCheck,
     mut state: ResMut<SelectionState>,
@@ -283,14 +280,14 @@ pub fn click_building_system(
         return;
     };
 
-    let hit = if pickable.0 {
+    let hit = if pickable.any() {
         pick_at_screen_pos(
             cursor_screen,
             cam,
             cam_tf,
             is_2d.is_some(),
             &spatial_grid,
-            &active_view.visible_target,
+            &pickable.tiles,
         )
     } else {
         None
@@ -391,6 +388,7 @@ pub fn sync_building_highlights_system(
     mode: Res<SelectionMode>,
     render_mode: Res<State<RenderMode>>,
     spatial_grid: Res<BuildingSpatialGrid>,
+    pickable: Res<BuildingsPickable>,
     lot_db: Res<LotDatabase>,
     mut commands: Commands,
     mut assets: HighlightAssets,
@@ -404,17 +402,20 @@ pub fn sync_building_highlights_system(
         prev.last_select_bin = None;
         prev.last_mass_bins.clear();
     }
-    let grid_or_db_changed = spatial_grid.is_changed() || lot_db.is_changed() || mode_changed;
+    let grid_or_db_changed =
+        spatial_grid.is_changed() || lot_db.is_changed() || pickable.is_changed() || mode_changed;
     let is_2d = cur_rm == RenderMode::Mode2D;
     // Keep 2D vertex z at 0.0 and place the layer Z on Transform so Transparent2d sorts above z=6.0 buildings.
     let z_override = if is_2d { Some(0.0) } else { None };
 
-    let target_hover =
-        if *mode == SelectionMode::Single && hover.hovered_bin != selection.selected_bin {
-            hover.hovered_bin
-        } else {
-            None
-        };
+    let target_hover = if *mode == SelectionMode::Single
+        && pickable.any()
+        && hover.hovered_bin != selection.selected_bin
+    {
+        hover.hovered_bin
+    } else {
+        None
+    };
 
     if target_hover != prev.last_hover_bin || (grid_or_db_changed && target_hover.is_some()) {
         prev.last_hover_bin = target_hover;
@@ -426,6 +427,7 @@ pub fn sync_building_highlights_system(
                 MAT_HIGHLIGHT_HOVER,
                 OVERLAY_Z_2D_HOVER,
                 &spatial_grid,
+                &pickable.tiles,
                 &lot_db,
                 is_2d,
                 z_override,
@@ -451,6 +453,7 @@ pub fn sync_building_highlights_system(
                 MAT_HIGHLIGHT_SELECT,
                 OVERLAY_Z_2D_SELECT,
                 &spatial_grid,
+                &pickable.tiles,
                 &lot_db,
                 is_2d,
                 z_override,
@@ -464,7 +467,7 @@ pub fn sync_building_highlights_system(
         }
     }
 
-    let target_mass: &[u32] = if *mode == SelectionMode::Mass {
+    let target_mass: &[u32] = if *mode == SelectionMode::Mass && pickable.any() {
         &drag.preview_bins
     } else {
         &[]
@@ -476,9 +479,13 @@ pub fn sync_building_highlights_system(
         prev.last_mass_bins.extend_from_slice(target_mass);
 
         if let Ok(ent) = overlays.mass_q.single() {
-            if let Some(mesh) =
-                spatial_grid.build_overlay_mesh(target_mass, &assets.meshes, 0.015, z_override)
-            {
+            if let Some(mesh) = spatial_grid.build_overlay_mesh_in_tiles(
+                target_mass,
+                Some(&pickable.tiles),
+                &assets.meshes,
+                0.015,
+                z_override,
+            ) {
                 let handle = assets.meshes.add(mesh);
                 let base_color = tier_srgb_color(OwnershipTier::MARKET);
                 if is_2d {
@@ -534,6 +541,7 @@ fn update_single_highlight(
     key_prefix: &str,
     layer_z_2d: f32,
     spatial_grid: &BuildingSpatialGrid,
+    active_tiles: &HashSet<TileCoord>,
     lot_db: &LotDatabase,
     is_2d: bool,
     z_override: Option<f32>,
@@ -548,7 +556,9 @@ fn update_single_highlight(
         commands.entity(entity).insert(Visibility::Hidden);
         return;
     };
-    let Some(mesh) = spatial_grid.build_overlay_mesh(&[bin], meshes, 0.018, z_override) else {
+    let Some(mesh) =
+        spatial_grid.build_overlay_mesh_in_tiles(&[bin], Some(active_tiles), meshes, 0.018, z_override)
+    else {
         commands.entity(entity).insert(Visibility::Hidden);
         return;
     };
@@ -662,14 +672,13 @@ pub fn drag_selection_system(
     render_mode: Res<State<RenderMode>>,
     camera_q: Query<(&Camera, &GlobalTransform), Or<(With<MapCamera3d>, With<MapCamera2d>)>>,
     spatial_grid: Res<BuildingSpatialGrid>,
-    active_view: Res<ActiveTileView>,
     pickable: Res<BuildingsPickable>,
     lot_db: Res<LotDatabase>,
     budget: Res<SimulationBudget>,
     mut convert_w: MessageWriter<ConvertBuildingAction>,
     mut scratch_bins: Local<Vec<u32>>,
 ) {
-    if !pickable.0 {
+    if !pickable.any() {
         if drag.start.is_some() || !drag.preview_bins.is_empty() {
             drag.start = None;
             drag.current = None;
@@ -711,7 +720,7 @@ pub fn drag_selection_system(
                     max,
                     render_mode.get().clone(),
                     &spatial_grid,
-                    &active_view.visible_target,
+                    &pickable.tiles,
                     &lot_db,
                     &budget,
                     &mut scratch_bins,
@@ -764,7 +773,7 @@ pub fn drag_selection_system(
                 max,
                 render_mode.get().clone(),
                 &spatial_grid,
-                &active_view.visible_target,
+                &pickable.tiles,
                 &lot_db,
                 &budget,
                 &mut scratch_bins,
@@ -909,13 +918,16 @@ mod tests {
                 index_end: 6,
             },
         ];
-        let mut tile_grid =
-            TileSpatialGrid::build(TileCoord::new(14, 4824, 6159), Vec3::ZERO, true, entries);
+        let coord = TileCoord::new(14, 4824, 6159);
+        let mut tile_grid = TileSpatialGrid::build(coord, Vec3::ZERO, true, entries);
         tile_grid.mesh_handle = mesh_handle;
 
         let mut grid = BuildingSpatialGrid::default();
         grid.insert_tile(tile_grid);
         app.insert_resource(grid);
+        app.insert_resource(BuildingsPickable {
+            tiles: HashSet::from([coord]),
+        });
 
         app.add_systems(Startup, spawn_highlight_overlays);
         app.add_systems(Update, sync_building_highlights_system);
@@ -960,6 +972,27 @@ mod tests {
             let m_tf = mass_q.single(app.world()).unwrap();
             assert_eq!(m_tf.translation.z, OVERLAY_Z_2D_MASS);
             assert!(m_tf.translation.z > 6.0);
+        }
+
+        // Hiding the tile's building layer clears hover, select, and mass overlays so hidden
+        // buildings never appear on hover or stay floating after zoom-out.
+        app.world_mut()
+            .resource_mut::<BuildingsPickable>()
+            .tiles
+            .clear();
+        app.update();
+        {
+            let mut vis_q = app.world_mut().query_filtered::<
+                &Visibility,
+                Or<(
+                    With<HoverHighlightMarker>,
+                    With<SelectHighlightMarker>,
+                    With<MassHighlightMarker>,
+                )>,
+            >();
+            for vis in vis_q.iter(app.world()) {
+                assert_eq!(*vis, Visibility::Hidden);
+            }
         }
 
         // Reset overlay entities across mode switch and ensure clean strip.

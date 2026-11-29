@@ -464,17 +464,18 @@ impl BuildingSpatialGrid {
         }
     }
 
-    /// Extracts exact triangles for all buildings in `bins` across loaded tiles into
-    /// a single world-space highlight mesh, avoiding Z-fighting via normal inflation
-    /// (`inflate` in 3D) or an explicit `z_override` (in 2D).
-    pub fn build_overlay_mesh(
+    /// Extracts exact triangles for all buildings in `bins` across loaded tiles (or `active_tiles`
+    /// if provided) into a single world-space highlight mesh, avoiding Z-fighting via normal
+    /// inflation (`inflate` in 3D) or an explicit `z_override` (in 2D).
+    pub fn build_overlay_mesh_in_tiles(
         &self,
         bins: &[u32],
+        active_tiles: Option<&HashSet<TileCoord>>,
         meshes: &Assets<Mesh>,
         inflate: f32,
         z_override: Option<f32>,
     ) -> Option<Mesh> {
-        if bins.is_empty() {
+        if bins.is_empty() || active_tiles.is_some_and(|set| set.is_empty()) {
             return None;
         }
 
@@ -483,6 +484,9 @@ impl BuildingSpatialGrid {
         let mut out_idx: Vec<u32> = Vec::new();
 
         for tile in self.tiles.values() {
+            if active_tiles.is_some_and(|set| !set.contains(&tile.coord)) {
+                continue;
+            }
             let Some(src_mesh) = meshes.get(&tile.mesh_handle) else {
                 continue;
             };
@@ -559,6 +563,17 @@ impl BuildingSpatialGrid {
         mesh.insert_indices(Indices::U32(out_idx));
         mesh.compress_indices();
         Some(mesh)
+    }
+
+    #[allow(dead_code)]
+    pub fn build_overlay_mesh(
+        &self,
+        bins: &[u32],
+        meshes: &Assets<Mesh>,
+        inflate: f32,
+        z_override: Option<f32>,
+    ) -> Option<Mesh> {
+        self.build_overlay_mesh_in_tiles(bins, None, meshes, inflate, z_override)
     }
 
     /// Computes the world-space tile root offset matching `MapConfig::tile_world_offset`

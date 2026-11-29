@@ -52,7 +52,7 @@ impl Plugin for AppPlugin {
             zoom: 14,
             origin_x: 4822, // center of Manhattan at zoom 14
             origin_y: 6160,
-            lru_capacity: 64,
+            lru_capacity: 256,
             ..MapConfig::default()
         };
 

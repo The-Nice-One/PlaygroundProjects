@@ -21,6 +21,8 @@ pub struct CameraState {
     pub last_cull_pos: Vec3,
     /// Last 2D zoom scale where culling was calculated.
     pub last_cull_scale: f32,
+    /// Last camera view direction where culling was calculated.
+    pub last_cull_dir: Vec3,
     /// Current 2D camera rotation angle in radians, where 0 = north-up.
     pub angle_2d: f32,
     /// Saved 3D orbit offset from `target` across 2D/3D toggles.
@@ -33,6 +35,7 @@ impl Default for CameraState {
             target: Vec3::ZERO,
             last_cull_pos: Vec3::splat(f32::MAX),
             last_cull_scale: -1.0,
+            last_cull_dir: Vec3::ZERO,
             angle_2d: 0.0,
             orbit_offset_3d: Vec3::new(0.0, 180.0, 120.0),
         }

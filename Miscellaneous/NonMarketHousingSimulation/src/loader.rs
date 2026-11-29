@@ -177,11 +177,20 @@ pub fn handle_load_events_system(
                     cached
                 } else {
                     match src.get_tile(coord.z, coord.x, coord.y).await {
-                        Ok(Some(raw)) => {
-                            let decompressed = Arc::new(decompress_if_gzip(raw));
-                            rc.insert(coord, Arc::clone(&decompressed));
-                            decompressed
-                        }
+                        Ok(Some(raw)) => match decompress_if_gzip(raw) {
+                            Ok(decompressed_vec) => {
+                                let decompressed = Arc::new(decompressed_vec);
+                                rc.insert(coord, Arc::clone(&decompressed));
+                                decompressed
+                            }
+                            Err(e) => {
+                                warn!("Tile decompress error for {coord}: {e}");
+                                q.lock()
+                                    .unwrap()
+                                    .push_back(TileLoadOutcome::Failed { coord, generation });
+                                return;
+                            }
+                        },
                         Ok(None) => {
                             q.lock()
                                 .unwrap()
@@ -197,6 +206,13 @@ pub fn handle_load_events_system(
                         }
                     }
                 };
+
+                if mvt_bytes.is_empty() {
+                    q.lock()
+                        .unwrap()
+                        .push_back(TileLoadOutcome::Empty { coord, generation });
+                    return;
+                }
 
                 #[cfg(target_arch = "wasm32")]
                 yield_to_browser().await;
@@ -451,15 +467,15 @@ pub fn unload_tile_system(
 
 // Background worker
 
-fn decompress_if_gzip(raw: Vec<u8>) -> Vec<u8> {
+fn decompress_if_gzip(raw: Vec<u8>) -> Result<Vec<u8>, String> {
     if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
         let mut gz = GzDecoder::new(&raw[..]);
         let mut out = Vec::with_capacity(raw.len() * 2);
-        if gz.read_to_end(&mut out).is_ok() && !out.is_empty() {
-            return out;
-        }
+        gz.read_to_end(&mut out)
+            .map_err(|e| format!("gzip: {e}"))?;
+        return Ok(out);
     }
-    raw
+    Ok(raw)
 }
 
 fn decode_mesh_tile(
@@ -666,4 +682,27 @@ fn decode_mesh_tile(
         spatial_grid,
         mode: snapshot.mode.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decompress_gzip_handles_empty_mvt_payload_without_returning_raw_header() {
+        // Exact 23-byte empty-deflate gzip sequence emitted by Tilemaker for 0-layer tiles.
+        let empty_tilemaker_gz = vec![
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x01, 0x00, 0x00, 0xff,
+            0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let decompressed = decompress_if_gzip(empty_tilemaker_gz).expect("valid empty gzip");
+        assert!(decompressed.is_empty());
+
+        // Non-gzip bytes pass straight through.
+        let raw_pbf = vec![0x1a, 0x04, 0x74, 0x65];
+        assert_eq!(decompress_if_gzip(raw_pbf.clone()).unwrap(), raw_pbf);
+
+        // Corrupt gzip header must error rather than falling back to protobuf decode.
+        assert!(decompress_if_gzip(vec![0x1f, 0x8b, 0x08, 0xff]).is_err());
+    }
 }
