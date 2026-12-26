@@ -1,4 +1,5 @@
 use crate::configuration::{LyricsLayerConfig, OverlayPosition};
+use crate::theme::OverlayThemeColors;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverlayRect {
@@ -42,6 +43,12 @@ pub trait OverlaySurface {
     fn hide(&mut self) -> anyhow::Result<()>;
     fn step(&mut self, wait_ms: u32) -> bool;
     fn wakeup_handle(&self) -> Box<dyn WakeupHandle>;
+    fn os_theme_colors(&mut self) -> Option<OverlayThemeColors> {
+        None
+    }
+    fn take_theme_changed(&mut self) -> bool {
+        false
+    }
 }
 
 pub fn apply_tray_protrusion(full: OverlayRect, tray: OverlayRect) -> OverlayRect {

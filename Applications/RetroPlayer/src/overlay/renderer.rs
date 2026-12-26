@@ -7,7 +7,7 @@ use cosmic_text::{
 };
 use tiny_skia::{
     BlendMode, Color, FillRule, GradientStop, LinearGradient, Mask, MaskType, Paint, PathBuilder,
-    Pixmap, PixmapPaint, Point, Rect, SpreadMode, Transform,
+    Pixmap, PixmapPaint, Point, Rect, SpreadMode, Stroke, Transform,
 };
 
 pub struct RenderedFrame {
@@ -139,8 +139,46 @@ impl OverlayRenderer {
         {
             let mut paint = Paint::default();
             paint.anti_alias = true;
-            paint.set_color_rgba8(14, 16, 24, (layer.background_opacity * 255.0).round() as u8);
+            let bg_alpha = (layer.background_opacity * (colors.card_bg[3] as f32 / 255.0) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            paint.set_color_rgba8(colors.card_bg[0], colors.card_bg[1], colors.card_bg[2], bg_alpha);
             pixmap.fill_path(&bg_path, &paint, FillRule::Winding, Transform::identity(), None);
+
+            if colors.card_border[3] > 0 {
+                let inset = 0.5 * scale;
+                if let Some(border_path) = rounded_rect_path(
+                    inset,
+                    inset,
+                    (box_w as f32 - scale).max(1.0),
+                    (box_h as f32 - scale).max(1.0),
+                    (layer.corner_radius * scale - inset).max(0.0),
+                ) {
+                    let mut border_paint = Paint::default();
+                    border_paint.anti_alias = true;
+                    let border_alpha = (colors.card_border[3] as f32
+                        * (layer.background_opacity / 0.55).clamp(0.35, 1.0))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                    border_paint.set_color_rgba8(
+                        colors.card_border[0],
+                        colors.card_border[1],
+                        colors.card_border[2],
+                        border_alpha,
+                    );
+                    let stroke = Stroke {
+                        width: 1.0 * scale,
+                        ..Default::default()
+                    };
+                    pixmap.stroke_path(
+                        &border_path,
+                        &border_paint,
+                        &stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
         }
 
         let avg_slot_h = (target_content_h / snap.slots.len().max(1) as f32).max(slot_stride_default);
@@ -190,8 +228,12 @@ impl OverlayRenderer {
                         &item.buf,
                         pad_x + 1.0 * scale,
                         y_top + 1.0 * scale,
-                        [0, 0, 0],
-                        item.alpha * 0.65,
+                        [
+                            colors.text_shadow[0],
+                            colors.text_shadow[1],
+                            colors.text_shadow[2],
+                        ],
+                        item.alpha * 0.65 * (colors.text_shadow[3] as f32 / 255.0),
                     );
                 }
                 draw_buffer_glyphs(
@@ -245,8 +287,12 @@ impl OverlayRenderer {
                 buf,
                 origin_x + 1.0 * scale,
                 origin_y + 1.0 * scale,
-                [0, 0, 0],
-                alpha * 0.65,
+                [
+                    colors.text_shadow[0],
+                    colors.text_shadow[1],
+                    colors.text_shadow[2],
+                ],
+                alpha * 0.65 * (colors.text_shadow[3] as f32 / 255.0),
             );
         }
 
@@ -553,5 +599,60 @@ mod tests {
             (frame.width * frame.height * 4) as usize
         );
         assert!(frame.premul_rgba.iter().any(|&b| b > 0));
+    }
+
+    #[test]
+    fn test_renderer_uses_theme_card_bg_and_border() {
+        let mut st = LyricTimelineState::new();
+        let now = Instant::now();
+        st.apply_command(
+            OverlayCommand::SetTrack {
+                track_id: 2,
+                granularity: SyncGranularity::Sentence,
+                lines: vec![LyricLine {
+                    text: "Hello Light Theme".into(),
+                    start_ms: 0,
+                    end_ms: 4000,
+                    sub_units: vec![],
+                }],
+                duration_ms: 5000,
+            },
+            now,
+        );
+        st.apply_command(
+            OverlayCommand::Sync {
+                track_id: 2,
+                position_ms: 500,
+                playing: true,
+            },
+            now,
+        );
+
+        let mut layer = LyricsLayerConfig::default();
+        layer.background_opacity = 0.85;
+        let light_colors = OverlayThemeColors::from_os(true, [0, 103, 192, 255]);
+        let snap = st.snapshot(now, &layer).unwrap();
+        let mut renderer = OverlayRenderer::new();
+        let frame = renderer.render(Some(&snap), &layer, &light_colors, 1.0).unwrap();
+
+        let cx = frame.width / 2;
+        let interior_idx = ((4 * frame.width + cx) * 4) as usize;
+        let top_border_idx = (cx * 4) as usize;
+        let interior = &frame.premul_rgba[interior_idx..interior_idx + 4];
+        let border = &frame.premul_rgba[top_border_idx..top_border_idx + 4];
+
+        // Light card interior should be light premultiplied gray-white, not hardcoded dark (14,16,24).
+        assert!(
+            interior[0] > 190 && interior[1] > 190 && interior[2] > 190,
+            "expected light card fill, got {:?}",
+            interior
+        );
+        // 1px dark hairline border should darken row 0 relative to row 4.
+        assert!(
+            border[0] < interior[0],
+            "expected dark hairline border on row 0 ({:?}) < interior row 4 ({:?})",
+            border,
+            interior
+        );
     }
 }

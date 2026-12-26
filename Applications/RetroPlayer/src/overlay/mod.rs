@@ -1,4 +1,4 @@
-use crate::configuration::LyricsLayerConfig;
+use crate::configuration::{LyricsLayerConfig, OverlayThemeMode};
 use crate::overlay::renderer::OverlayRenderer;
 use crate::overlay::surface::{OverlaySurface, compute_anchor_xy};
 use crate::overlay::timeline::LyricTimelineState;
@@ -48,6 +48,17 @@ fn create_surface() -> Box<dyn OverlaySurface> {
     Box::new(surface::NoopSurface)
 }
 
+pub fn resolve_active_colors<'a>(
+    mode: OverlayThemeMode,
+    terminal: &'a OverlayThemeColors,
+    os: Option<&'a OverlayThemeColors>,
+) -> &'a OverlayThemeColors {
+    match mode {
+        OverlayThemeMode::Terminal => terminal,
+        OverlayThemeMode::Os => os.unwrap_or(terminal),
+    }
+}
+
 pub fn run_overlay_process() {
     let mut surface = create_surface();
     let wakeup = surface.wakeup_handle();
@@ -78,7 +89,8 @@ pub fn run_overlay_process() {
     let mut timeline = LyricTimelineState::new();
     let mut renderer = OverlayRenderer::new();
     let mut layer = LyricsLayerConfig::default();
-    let mut colors = OverlayThemeColors::default();
+    let mut terminal_colors = OverlayThemeColors::default();
+    let mut os_colors = surface.os_theme_colors();
     let mut last_metrics_check = Instant::now() - Duration::from_secs(1);
     let mut metrics = surface.display_metrics(layer.avoid_taskbar);
     let mut anchor_pos: Option<(f32, f32)> = None;
@@ -93,7 +105,10 @@ pub fn run_overlay_process() {
                     colors: c,
                 } => {
                     layer = l;
-                    colors = c;
+                    terminal_colors = c;
+                    if layer.theme == OverlayThemeMode::Os {
+                        os_colors = surface.os_theme_colors();
+                    }
                     metrics_dirty = true;
                 }
                 OverlayCommand::Shutdown => {
@@ -104,14 +119,20 @@ pub fn run_overlay_process() {
             }
         }
 
+        if surface.take_theme_changed() && layer.theme == OverlayThemeMode::Os {
+            os_colors = surface.os_theme_colors();
+        }
+
         if metrics_dirty || now.duration_since(last_metrics_check) >= Duration::from_millis(200) {
             metrics = surface.display_metrics(layer.avoid_taskbar);
             last_metrics_check = now;
         }
 
+        let active_colors =
+            resolve_active_colors(layer.theme, &terminal_colors, os_colors.as_ref());
         let snapshot = timeline.snapshot(now, &layer);
         let animating_timeline = snapshot.as_ref().is_some_and(|s| s.needs_animation_frame);
-        let frame = renderer.render(snapshot.as_ref(), &layer, &colors, metrics.dpi_scale);
+        let frame = renderer.render(snapshot.as_ref(), &layer, active_colors, metrics.dpi_scale);
 
         let mut easing_anchor = false;
         let is_visible = frame.is_some();
@@ -182,5 +203,24 @@ mod tests {
             }
             _ => panic!("unexpected variant"),
         }
+    }
+
+    #[test]
+    fn test_resolve_active_colors_mode_and_fallback() {
+        let terminal = OverlayThemeColors::default();
+        let os = OverlayThemeColors::from_os(true, [0, 103, 192, 255]);
+
+        assert_eq!(
+            resolve_active_colors(crate::configuration::OverlayThemeMode::Terminal, &terminal, Some(&os)),
+            &terminal
+        );
+        assert_eq!(
+            resolve_active_colors(crate::configuration::OverlayThemeMode::Os, &terminal, Some(&os)),
+            &os
+        );
+        assert_eq!(
+            resolve_active_colors(crate::configuration::OverlayThemeMode::Os, &terminal, None),
+            &terminal
+        );
     }
 }

@@ -1,9 +1,12 @@
 use super::surface::{
     DisplayMetrics, OverlayRect, OverlaySurface, WakeupHandle, apply_tray_protrusion,
 };
+use crate::theme::OverlayThemeColors;
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, S_OK, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetColorizationColor, DwmGetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
@@ -11,18 +14,21 @@ use windows_sys::Win32::Graphics::Gdi::{
     ReleaseDC, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect, HWND_TOPMOST, IsWindowVisible,
-    MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WM_APP, WM_DESTROY, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    FindWindowW, GWLP_USERDATA, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowRect, HWND_TOPMOST, IsWindowVisible, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WM_APP, WM_DESTROY, WM_DWMCOLORIZATIONCOLORCHANGED, WM_QUIT,
+    WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_WAKEUP: u32 = WM_APP + 1;
@@ -112,6 +118,10 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 0
@@ -119,6 +129,78 @@ unsafe extern "system" fn wnd_proc(
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
+}
+
+fn abgr_dword_to_rgba(v: u32) -> [u8; 4] {
+    [
+        (v & 0xFF) as u8,
+        ((v >> 8) & 0xFF) as u8,
+        ((v >> 16) & 0xFF) as u8,
+        255,
+    ]
+}
+
+fn argb_dword_to_rgba(v: u32) -> [u8; 4] {
+    [
+        ((v >> 16) & 0xFF) as u8,
+        ((v >> 8) & 0xFF) as u8,
+        (v & 0xFF) as u8,
+        255,
+    ]
+}
+
+fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let value_w: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut data as *mut u32 as *mut c_void,
+            &mut size,
+        )
+    };
+    if err == 0 && size == std::mem::size_of::<u32>() as u32 {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+fn query_dwm_colorization_rgba() -> Option<[u8; 4]> {
+    unsafe {
+        let mut color: u32 = 0;
+        let mut opaque: i32 = 0;
+        if DwmGetColorizationColor(&mut color, &mut opaque) == S_OK {
+            Some(argb_dword_to_rgba(color))
+        } else {
+            None
+        }
+    }
+}
+
+fn query_windows_os_theme() -> OverlayThemeColors {
+    let is_light = read_hkcu_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "AppsUseLightTheme",
+    )
+    .is_some_and(|v| v != 0);
+
+    let accent = read_hkcu_dword(r"Software\Microsoft\Windows\DWM", "AccentColor")
+        .map(abgr_dword_to_rgba)
+        .or_else(query_dwm_colorization_rgba)
+        .unwrap_or(if is_light {
+            [0, 103, 192, 255]
+        } else {
+            [90, 165, 255, 255]
+        });
+
+    OverlayThemeColors::from_os(is_light, accent)
 }
 
 fn rect_to_overlay(r: RECT) -> OverlayRect {
@@ -340,5 +422,46 @@ impl OverlaySurface for Win32Surface {
         Box::new(Win32Wakeup {
             hwnd: self.hwnd as isize,
         })
+    }
+
+    fn os_theme_colors(&mut self) -> Option<OverlayThemeColors> {
+        Some(query_windows_os_theme())
+    }
+
+    fn take_theme_changed(&mut self) -> bool {
+        unsafe {
+            if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) != 0 {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dword_color_byte_order_conversions() {
+        // HKCU\Software\Microsoft\Windows\DWM\AccentColor uses 0xAABBGGRR
+        assert_eq!(abgr_dword_to_rgba(0xFF0000FF), [255, 0, 0, 255]);
+        assert_eq!(abgr_dword_to_rgba(0xFFD77800), [0, 120, 215, 255]);
+
+        // DwmGetColorizationColor uses 0xAARRGGBB
+        assert_eq!(argb_dword_to_rgba(0xFFFF0000), [255, 0, 0, 255]);
+        assert_eq!(argb_dword_to_rgba(0xFF0078D7), [0, 120, 215, 255]);
+    }
+
+    #[test]
+    fn test_query_windows_os_theme_reads_valid_palette() {
+        let colors = query_windows_os_theme();
+        assert_eq!(colors.primary[3], 255);
+        assert_eq!(colors.secondary[3], 255);
+        assert_eq!(colors.accent[3], 255);
+        assert_eq!(colors.card_bg[3], 255);
+        assert!(colors.card_border[3] > 0);
     }
 }

@@ -57,6 +57,7 @@ embed_in_audio = true
 # Floating desktop lyrics overlay widget configuration.
 [lyrics_layer]
 enabled = false
+theme = \"terminal\"
 position = \"bottom-center\"
 text_alignment = \"center\"
 lines_above = 0
@@ -261,10 +262,36 @@ impl TextAlignment {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverlayThemeMode {
+    #[default]
+    Terminal,
+    Os,
+}
+
+impl OverlayThemeMode {
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "terminal" => Self::Terminal,
+            "os" => Self::Os,
+            other => {
+                log::warn!(
+                    "Unknown lyrics_layer.theme '{}', falling back to terminal",
+                    other
+                );
+                Self::Terminal
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LyricsLayerTemplate {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_layer_theme")]
+    pub theme: String,
     #[serde(default = "default_layer_position")]
     pub position: String,
     #[serde(default = "default_layer_alignment")]
@@ -293,6 +320,9 @@ pub struct LyricsLayerTemplate {
     pub max_restart_attempts: u32,
 }
 
+fn default_layer_theme() -> String {
+    "terminal".to_string()
+}
 fn default_layer_position() -> String {
     "bottom-center".to_string()
 }
@@ -328,6 +358,7 @@ impl Default for LyricsLayerTemplate {
     fn default() -> Self {
         Self {
             enabled: false,
+            theme: default_layer_theme(),
             position: default_layer_position(),
             text_alignment: default_layer_alignment(),
             lines_above: 0,
@@ -445,6 +476,7 @@ impl Default for LyricsConfig {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct LyricsLayerConfig {
     pub enabled: bool,
+    pub theme: OverlayThemeMode,
     pub position: OverlayPosition,
     pub text_alignment: TextAlignment,
     pub lines_above: usize,
@@ -464,6 +496,7 @@ impl From<LyricsLayerTemplate> for LyricsLayerConfig {
     fn from(val: LyricsLayerTemplate) -> Self {
         Self {
             enabled: val.enabled,
+            theme: OverlayThemeMode::from_config_str(&val.theme),
             position: OverlayPosition::from_config_str(&val.position),
             text_alignment: TextAlignment::from_config_str(&val.text_alignment),
             lines_above: val.lines_above,
@@ -615,6 +648,7 @@ mod tests {
         let legacy_tmpl: ConfigurationTemplate = toml::from_str(legacy_toml).unwrap();
         let legacy_cfg: Configuration = legacy_tmpl.into();
         assert!(!legacy_cfg.lyrics_layer.enabled);
+        assert_eq!(legacy_cfg.lyrics_layer.theme, OverlayThemeMode::Terminal);
         assert_eq!(legacy_cfg.lyrics_layer.position, OverlayPosition::BottomCenter);
         assert_eq!(legacy_cfg.lyrics_layer.text_alignment, TextAlignment::Center);
         assert_eq!(legacy_cfg.lyrics_layer.lines_above, 0);
@@ -631,6 +665,7 @@ mod tests {
 
             [lyrics-layer]
             enabled = true
+            theme = "OS"
             position = "TOP-RIGHT"
             text_alignment = "right"
             lines_above = 1
@@ -646,6 +681,7 @@ mod tests {
         let kebab_tmpl: ConfigurationTemplate = toml::from_str(kebab_toml).unwrap();
         let kebab_cfg: Configuration = kebab_tmpl.into();
         assert!(kebab_cfg.lyrics_layer.enabled);
+        assert_eq!(kebab_cfg.lyrics_layer.theme, OverlayThemeMode::Os);
         assert_eq!(kebab_cfg.lyrics_layer.position, OverlayPosition::TopRight);
         assert_eq!(kebab_cfg.lyrics_layer.text_alignment, TextAlignment::Right);
         assert_eq!(kebab_cfg.lyrics_layer.lines_above, 1);
@@ -667,13 +703,20 @@ mod tests {
             theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
 
             [lyrics_layer]
+            theme = "glass"
             position = "diagonal-corner"
             text_alignment = "justified"
         "#;
         let cfg: Configuration = toml::from_str::<ConfigurationTemplate>(invalid_toml)
             .unwrap()
             .into();
+        assert_eq!(cfg.lyrics_layer.theme, OverlayThemeMode::Terminal);
         assert_eq!(cfg.lyrics_layer.position, OverlayPosition::BottomCenter);
         assert_eq!(cfg.lyrics_layer.text_alignment, TextAlignment::Center);
+
+        let default_cfg: Configuration = toml::from_str::<ConfigurationTemplate>(DEFAULT_CONFIGURATION_CONTENT)
+            .unwrap()
+            .into();
+        assert_eq!(default_cfg.lyrics_layer.theme, OverlayThemeMode::Terminal);
     }
 }
