@@ -12,7 +12,7 @@ pub use cache::{prune_cache, record_download};
 pub use coordinator::StreamingCoordinator;
 pub use library::LibraryIndex;
 #[allow(unused_imports)]
-pub use lyrics::{SyncGranularity, TrackLyrics, fetch_best_lyrics};
+pub use lyrics::{SyncGranularity, TrackLyrics, fetch_best_lyrics, load_lyrics_for_track};
 pub use recommend::{RecommendedTrack, StreamingConfigSnapshot};
 #[allow(unused_imports)]
 pub use session::{DownloadOrigin, RefreshMode, StreamingEvent, StreamingSession};

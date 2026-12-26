@@ -53,6 +53,23 @@ enabled = true
 prefer_synced = true
 save_lrc_file = true
 embed_in_audio = true
+
+# Floating desktop lyrics overlay widget configuration.
+[lyrics_layer]
+enabled = false
+position = \"bottom-center\"
+text_alignment = \"center\"
+lines_above = 0
+lines_below = 2
+width = 640
+margin_x = 32
+margin_y = 48
+font_size = 20.0
+background_opacity = 0.55
+corner_radius = 12.0
+avoid_taskbar = true
+restart_on_crash = true
+max_restart_attempts = 3
 ";
 
 pub fn get_configuration_path() -> Result<PathBuf> {
@@ -186,6 +203,148 @@ impl Default for LyricsTemplate {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverlayPosition {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    Center,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl OverlayPosition {
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top-left" => Self::TopLeft,
+            "top-center" => Self::TopCenter,
+            "top-right" => Self::TopRight,
+            "center" => Self::Center,
+            "bottom-left" => Self::BottomLeft,
+            "bottom-center" => Self::BottomCenter,
+            "bottom-right" => Self::BottomRight,
+            other => {
+                log::warn!(
+                    "Unknown lyrics_layer.position '{}', falling back to bottom-center",
+                    other
+                );
+                Self::BottomCenter
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TextAlignment {
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlignment {
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" => Self::Left,
+            "center" => Self::Center,
+            "right" => Self::Right,
+            other => {
+                log::warn!(
+                    "Unknown lyrics_layer.text_alignment '{}', falling back to center",
+                    other
+                );
+                Self::Center
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct LyricsLayerTemplate {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_layer_position")]
+    pub position: String,
+    #[serde(default = "default_layer_alignment")]
+    pub text_alignment: String,
+    #[serde(default)]
+    pub lines_above: usize,
+    #[serde(default = "default_lines_below")]
+    pub lines_below: usize,
+    #[serde(default = "default_layer_width")]
+    pub width: u32,
+    #[serde(default = "default_layer_margin_x")]
+    pub margin_x: i32,
+    #[serde(default = "default_layer_margin_y")]
+    pub margin_y: i32,
+    #[serde(default = "default_layer_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_layer_bg_opacity")]
+    pub background_opacity: f32,
+    #[serde(default = "default_layer_corner_radius")]
+    pub corner_radius: f32,
+    #[serde(default = "default_true")]
+    pub avoid_taskbar: bool,
+    #[serde(default = "default_true")]
+    pub restart_on_crash: bool,
+    #[serde(default = "default_max_restart_attempts")]
+    pub max_restart_attempts: u32,
+}
+
+fn default_layer_position() -> String {
+    "bottom-center".to_string()
+}
+fn default_layer_alignment() -> String {
+    "center".to_string()
+}
+fn default_lines_below() -> usize {
+    2
+}
+fn default_layer_width() -> u32 {
+    640
+}
+fn default_layer_margin_x() -> i32 {
+    32
+}
+fn default_layer_margin_y() -> i32 {
+    48
+}
+fn default_layer_font_size() -> f32 {
+    20.0
+}
+fn default_layer_bg_opacity() -> f32 {
+    0.55
+}
+fn default_layer_corner_radius() -> f32 {
+    12.0
+}
+fn default_max_restart_attempts() -> u32 {
+    3
+}
+
+impl Default for LyricsLayerTemplate {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            position: default_layer_position(),
+            text_alignment: default_layer_alignment(),
+            lines_above: 0,
+            lines_below: default_lines_below(),
+            width: default_layer_width(),
+            margin_x: default_layer_margin_x(),
+            margin_y: default_layer_margin_y(),
+            font_size: default_layer_font_size(),
+            background_opacity: default_layer_bg_opacity(),
+            corner_radius: default_layer_corner_radius(),
+            avoid_taskbar: true,
+            restart_on_crash: true,
+            max_restart_attempts: default_max_restart_attempts(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct ConfigurationTemplate {
     pub songs_directory: String,
@@ -201,6 +360,8 @@ pub struct ConfigurationTemplate {
     pub streaming: StreamingTemplate,
     #[serde(default)]
     pub lyrics: LyricsTemplate,
+    #[serde(default, alias = "lyrics-layer")]
+    pub lyrics_layer: LyricsLayerTemplate,
 }
 
 pub struct Theme {
@@ -281,6 +442,51 @@ impl Default for LyricsConfig {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LyricsLayerConfig {
+    pub enabled: bool,
+    pub position: OverlayPosition,
+    pub text_alignment: TextAlignment,
+    pub lines_above: usize,
+    pub lines_below: usize,
+    pub width: u32,
+    pub margin_x: i32,
+    pub margin_y: i32,
+    pub font_size: f32,
+    pub background_opacity: f32,
+    pub corner_radius: f32,
+    pub avoid_taskbar: bool,
+    pub restart_on_crash: bool,
+    pub max_restart_attempts: u32,
+}
+
+impl From<LyricsLayerTemplate> for LyricsLayerConfig {
+    fn from(val: LyricsLayerTemplate) -> Self {
+        Self {
+            enabled: val.enabled,
+            position: OverlayPosition::from_config_str(&val.position),
+            text_alignment: TextAlignment::from_config_str(&val.text_alignment),
+            lines_above: val.lines_above,
+            lines_below: val.lines_below,
+            width: val.width.max(160),
+            margin_x: val.margin_x.max(0),
+            margin_y: val.margin_y.max(0),
+            font_size: val.font_size.max(8.0),
+            background_opacity: val.background_opacity.clamp(0.0, 1.0),
+            corner_radius: val.corner_radius.max(0.0),
+            avoid_taskbar: val.avoid_taskbar,
+            restart_on_crash: val.restart_on_crash,
+            max_restart_attempts: val.max_restart_attempts,
+        }
+    }
+}
+
+impl Default for LyricsLayerConfig {
+    fn default() -> Self {
+        LyricsLayerTemplate::default().into()
+    }
+}
+
 pub struct Configuration {
     pub songs_directory: String,
     pub song_directories: Vec<String>,
@@ -290,6 +496,7 @@ pub struct Configuration {
     pub theme: Theme,
     pub streaming: StreamingConfig,
     pub lyrics: LyricsConfig,
+    pub lyrics_layer: LyricsLayerConfig,
 }
 
 impl From<ConfigurationTemplate> for Configuration {
@@ -307,6 +514,7 @@ impl From<ConfigurationTemplate> for Configuration {
             },
             streaming: value.streaming.into(),
             lyrics: value.lyrics.into(),
+            lyrics_layer: value.lyrics_layer.into(),
         }
     }
 }
@@ -326,6 +534,7 @@ impl std::default::Default for Configuration {
             },
             streaming: StreamingConfig::default(),
             lyrics: LyricsConfig::default(),
+            lyrics_layer: LyricsLayerConfig::default(),
         }
     }
 }
@@ -394,5 +603,77 @@ mod tests {
         assert_eq!(config.preshuffle, true);
         assert_eq!(config.streaming.streaming_mode, true);
         assert_eq!(config.streaming.recommendations_cache_limit, 50);
+    }
+
+    #[test]
+    fn test_lyrics_layer_defaults_and_alias() {
+        let legacy_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+        "#;
+        let legacy_tmpl: ConfigurationTemplate = toml::from_str(legacy_toml).unwrap();
+        let legacy_cfg: Configuration = legacy_tmpl.into();
+        assert!(!legacy_cfg.lyrics_layer.enabled);
+        assert_eq!(legacy_cfg.lyrics_layer.position, OverlayPosition::BottomCenter);
+        assert_eq!(legacy_cfg.lyrics_layer.text_alignment, TextAlignment::Center);
+        assert_eq!(legacy_cfg.lyrics_layer.lines_above, 0);
+        assert_eq!(legacy_cfg.lyrics_layer.lines_below, 2);
+        assert_eq!(legacy_cfg.lyrics_layer.width, 640);
+        assert_eq!(legacy_cfg.lyrics_layer.avoid_taskbar, true);
+        assert_eq!(legacy_cfg.lyrics_layer.restart_on_crash, true);
+        assert_eq!(legacy_cfg.lyrics_layer.max_restart_attempts, 3);
+
+        let kebab_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+
+            [lyrics-layer]
+            enabled = true
+            position = "TOP-RIGHT"
+            text_alignment = "right"
+            lines_above = 1
+            lines_below = 1
+            width = 80
+            font_size = 4.0
+            background_opacity = 1.5
+            corner_radius = -4.0
+            avoid_taskbar = false
+            restart_on_crash = false
+            max_restart_attempts = 5
+        "#;
+        let kebab_tmpl: ConfigurationTemplate = toml::from_str(kebab_toml).unwrap();
+        let kebab_cfg: Configuration = kebab_tmpl.into();
+        assert!(kebab_cfg.lyrics_layer.enabled);
+        assert_eq!(kebab_cfg.lyrics_layer.position, OverlayPosition::TopRight);
+        assert_eq!(kebab_cfg.lyrics_layer.text_alignment, TextAlignment::Right);
+        assert_eq!(kebab_cfg.lyrics_layer.lines_above, 1);
+        assert_eq!(kebab_cfg.lyrics_layer.lines_below, 1);
+        assert_eq!(kebab_cfg.lyrics_layer.width, 160);
+        assert_eq!(kebab_cfg.lyrics_layer.font_size, 8.0);
+        assert_eq!(kebab_cfg.lyrics_layer.background_opacity, 1.0);
+        assert_eq!(kebab_cfg.lyrics_layer.corner_radius, 0.0);
+        assert!(!kebab_cfg.lyrics_layer.avoid_taskbar);
+        assert!(!kebab_cfg.lyrics_layer.restart_on_crash);
+        assert_eq!(kebab_cfg.lyrics_layer.max_restart_attempts, 5);
+    }
+
+    #[test]
+    fn test_lyrics_layer_invalid_enum_fallbacks() {
+        let invalid_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+
+            [lyrics_layer]
+            position = "diagonal-corner"
+            text_alignment = "justified"
+        "#;
+        let cfg: Configuration = toml::from_str::<ConfigurationTemplate>(invalid_toml)
+            .unwrap()
+            .into();
+        assert_eq!(cfg.lyrics_layer.position, OverlayPosition::BottomCenter);
+        assert_eq!(cfg.lyrics_layer.text_alignment, TextAlignment::Center);
     }
 }

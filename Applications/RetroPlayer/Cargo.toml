@@ -7,7 +7,6 @@ edition = "2024"
 retro_engine = { git = "https://github.com/The-Nice-One/PlaygroundProjects" }
 discord-presence = "2.1.0"
 souvlaki = "0.8.3"
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
 kira = "0.10.4"
 indexmap = "2.9.0"
 rand = "0.9.1"
@@ -22,3 +21,17 @@ anyhow = "1.0.100"
 ureq = { version = "2", features = ["json", "native-tls"] }
 serde_json = "1.0"
 lofty = "0.21"
+tiny-skia = "0.12"
+cosmic-text = "0.16"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Console",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+] }

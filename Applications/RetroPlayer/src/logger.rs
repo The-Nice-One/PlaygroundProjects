@@ -32,6 +32,7 @@ pub enum EntryId {
     DiscordPresence,
     Player,
     Streaming,
+    LyricsLayer,
 }
 
 pub static LOGGER: LazyLock<Arc<Mutex<Log<EntryId>>>> = LazyLock::new(|| {

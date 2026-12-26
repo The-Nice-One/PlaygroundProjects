@@ -19,6 +19,7 @@ mod components;
 mod configuration;
 mod handlers;
 mod logger;
+mod overlay;
 mod player;
 mod presence;
 mod streaming;
@@ -45,6 +46,11 @@ pub static PROJECT_DIRECTORY: LazyLock<ProjectDirs> = LazyLock::new(|| {
 });
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--lyrics-overlay") {
+        crate::overlay::run_overlay_process();
+        return;
+    }
+
     let (mut playlist_paths, restore_last_playlist) = {
         let config = configuration!();
         let mut paths = Vec::<String>::new();
@@ -197,6 +203,14 @@ fn main() {
     let mut last_topup_refresh_attempt: Option<std::time::Instant> =
         Some(std::time::Instant::now());
     let mut last_refresh_generation = streaming_session.refresh_generation;
+    let mut overlay_bridge = {
+        let cfg = configuration!();
+        let colors = crate::theme::OverlayThemeColors::from_theme(&cfg.theme);
+        crate::overlay::bridge::OverlayBridge::new(cfg.lyrics_layer.clone(), colors)
+    };
+    let mut next_track_id: u64 = 1;
+    let mut active_track_id: Option<u64> = None;
+
     while running {
         terminal.poll(100);
         terminal.top();
@@ -245,6 +259,24 @@ fn main() {
                     .set_volume(volume_bar.db, kira::Tween::default());
 
                 let song_name = player.current().unwrap().0.clone();
+                let track_id = next_track_id;
+                next_track_id = next_track_id.wrapping_add(1).max(1);
+                active_track_id = Some(track_id);
+                let duration_ms = duration.as_millis() as u64;
+                if let Some(lyrics) = crate::streaming::load_lyrics_for_track(
+                    std::path::Path::new(path),
+                    Some(duration_ms),
+                ) {
+                    overlay_bridge.set_track(
+                        track_id,
+                        lyrics.granularity,
+                        lyrics.lines,
+                        duration_ms,
+                    );
+                } else {
+                    overlay_bridge.clear_track();
+                }
+
                 media_controls
                     .set_metadata(MediaMetadata {
                         title: Some(&song_name),
@@ -549,8 +581,20 @@ fn main() {
             let rendered = view.render(&mut view_state);
             terminal.print(&rendered);
         }
+
+        if player.songs.is_empty() && active_track_id.is_some() {
+            overlay_bridge.clear_track();
+            active_track_id = None;
+        }
+        if let (Some(s), Some(tid)) = (&sound, active_track_id) {
+            let pos_ms = (s.position().max(0.0) * 1000.0) as u64;
+            let playing = s.state() == kira::sound::PlaybackState::Playing;
+            overlay_bridge.sync(tid, pos_ms, playing);
+        }
+        overlay_bridge.poll();
     }
 
+    overlay_bridge.shutdown();
     terminal.deinit();
     if let Some(mut s) = sound {
         s.stop(Tween::default());
