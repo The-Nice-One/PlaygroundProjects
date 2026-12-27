@@ -53,6 +53,13 @@ enabled = true
 prefer_synced = true
 save_lrc_file = true
 embed_in_audio = true
+# Automatically fetch missing lyrics and upgrade plain/sentence lyrics toward word-synced
+# for tracks in the active playlist on startup and playlist switch.
+backfill_missing = false
+# Also scan direct audio files in the active playlist's recommendations/ folder.
+backfill_recommendations = false
+# Minimum hours before re-checking a track that previously returned not_found, plain, or sentence (0 disables cooldown).
+backfill_cooldown_hours = 24
 
 # Floating desktop lyrics overlay widget configuration.
 [lyrics_layer]
@@ -174,6 +181,10 @@ fn default_restore_last_playlist() -> bool {
     true
 }
 
+fn default_backfill_cooldown_hours() -> u64 {
+    24
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LyricsTemplate {
     #[serde(default = "default_true")]
@@ -186,6 +197,14 @@ pub struct LyricsTemplate {
     pub embed_in_audio: bool,
     #[serde(default)]
     pub apple_developer_token: Option<String>,
+    #[serde(default)]
+    pub genius_access_token: Option<String>,
+    #[serde(default)]
+    pub backfill_missing: bool,
+    #[serde(default)]
+    pub backfill_recommendations: bool,
+    #[serde(default = "default_backfill_cooldown_hours")]
+    pub backfill_cooldown_hours: u64,
 }
 
 fn default_true() -> bool {
@@ -200,6 +219,10 @@ impl Default for LyricsTemplate {
             save_lrc_file: true,
             embed_in_audio: true,
             apple_developer_token: None,
+            genius_access_token: None,
+            backfill_missing: false,
+            backfill_recommendations: false,
+            backfill_cooldown_hours: default_backfill_cooldown_hours(),
         }
     }
 }
@@ -447,6 +470,10 @@ pub struct LyricsConfig {
     pub save_lrc_file: bool,
     pub embed_in_audio: bool,
     pub apple_developer_token: Option<String>,
+    pub genius_access_token: Option<String>,
+    pub backfill_missing: bool,
+    pub backfill_recommendations: bool,
+    pub backfill_cooldown_hours: u64,
 }
 
 impl From<LyricsTemplate> for LyricsConfig {
@@ -457,19 +484,17 @@ impl From<LyricsTemplate> for LyricsConfig {
             save_lrc_file: val.save_lrc_file,
             embed_in_audio: val.embed_in_audio,
             apple_developer_token: val.apple_developer_token,
+            genius_access_token: val.genius_access_token,
+            backfill_missing: val.backfill_missing,
+            backfill_recommendations: val.backfill_recommendations,
+            backfill_cooldown_hours: val.backfill_cooldown_hours,
         }
     }
 }
 
 impl Default for LyricsConfig {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            prefer_synced: true,
-            save_lrc_file: true,
-            embed_in_audio: true,
-            apple_developer_token: None,
-        }
+        LyricsTemplate::default().into()
     }
 }
 
@@ -636,6 +661,50 @@ mod tests {
         assert_eq!(config.preshuffle, true);
         assert_eq!(config.streaming.streaming_mode, true);
         assert_eq!(config.streaming.recommendations_cache_limit, 50);
+    }
+
+    #[test]
+    fn test_lyrics_backfill_config_defaults_and_legacy_compat() {
+        let legacy_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [lyrics]
+            enabled = true
+            prefer_synced = true
+            save_lrc_file = false
+            embed_in_audio = true
+        "#;
+        let tmpl: ConfigurationTemplate = toml::from_str(legacy_toml).unwrap();
+        let cfg: Configuration = tmpl.into();
+        assert!(!cfg.lyrics.backfill_missing);
+        assert!(!cfg.lyrics.backfill_recommendations);
+        assert_eq!(cfg.lyrics.backfill_cooldown_hours, 24);
+        assert_eq!(cfg.lyrics.genius_access_token, None);
+    }
+
+    #[test]
+    fn test_lyrics_backfill_config_custom_values() {
+        let custom_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [lyrics]
+            enabled = true
+            prefer_synced = false
+            save_lrc_file = true
+            embed_in_audio = false
+            backfill_missing = true
+            backfill_recommendations = true
+            backfill_cooldown_hours = 12
+            genius_access_token = "tok_123"
+        "#;
+        let tmpl: ConfigurationTemplate = toml::from_str(custom_toml).unwrap();
+        let cfg: Configuration = tmpl.into();
+        assert!(cfg.lyrics.backfill_missing);
+        assert!(cfg.lyrics.backfill_recommendations);
+        assert_eq!(cfg.lyrics.backfill_cooldown_hours, 12);
+        assert_eq!(cfg.lyrics.genius_access_token.as_deref(), Some("tok_123"));
     }
 
     #[test]

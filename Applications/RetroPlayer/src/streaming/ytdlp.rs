@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -616,6 +617,193 @@ pub fn tag_file(
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TrackFileMetadata {
+    pub artists: Vec<String>,
+    pub title: String,
+    pub album: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub video_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct YtdlpSubtitleFormat {
+    #[serde(default)]
+    pub ext: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct YtdlpVideoLyricsInfo {
+    #[serde(default)]
+    pub subtitles: HashMap<String, Vec<YtdlpSubtitleFormat>>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+fn split_artist_credits(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(", ") {
+        for sub in part.split(" & ") {
+            let trimmed = sub.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn read_track_metadata(path: &Path) -> TrackFileMetadata {
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::probe::Probe;
+    use lofty::tag::{Accessor, ItemKey, ItemValue};
+
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let (fallback_artists, fallback_title) = if let Some((a, t)) = stem.split_once(" - ") {
+        (split_artist_credits(a), t.trim().to_string())
+    } else {
+        (Vec::new(), stem.clone())
+    };
+
+    let Ok(probe) = Probe::open(path) else {
+        return TrackFileMetadata {
+            artists: fallback_artists,
+            title: fallback_title,
+            album: None,
+            duration_secs: None,
+            video_url: None,
+        };
+    };
+    let Ok(tagged_file) = probe.read() else {
+        return TrackFileMetadata {
+            artists: fallback_artists,
+            title: fallback_title,
+            album: None,
+            duration_secs: None,
+            video_url: None,
+        };
+    };
+
+    let dur = tagged_file.properties().duration().as_secs_f64();
+    let duration_secs = if dur > 0.0 { Some(dur) } else { None };
+    let tag = tagged_file.primary_tag().or_else(|| tagged_file.first_tag());
+
+    let (artists, title, album, video_url) = if let Some(t) = tag {
+        let artists = t
+            .artist()
+            .map(|a| split_artist_credits(a.as_ref()))
+            .filter(|v| !v.is_empty())
+            .unwrap_or(fallback_artists);
+        let title = t
+            .title()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_title);
+        let album = t
+            .album()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let video_url = t
+            .get(&ItemKey::AudioSourceUrl)
+            .and_then(|item| match item.value() {
+                ItemValue::Locator(s) | ItemValue::Text(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                _ => None,
+            });
+        (artists, title, album, video_url)
+    } else {
+        (fallback_artists, fallback_title, None, None)
+    };
+
+    TrackFileMetadata {
+        artists,
+        title,
+        album,
+        duration_secs,
+        video_url,
+    }
+}
+
+pub fn embed_lyrics_only(path: &Path, lyrics_content: &str) -> anyhow::Result<()> {
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::probe::Probe;
+    use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
+
+    let mut tagged_file = Probe::open(path)?.read()?;
+    let tag_type = tagged_file.primary_tag_type();
+
+    if tagged_file.primary_tag().is_none() {
+        tagged_file.insert_tag(Tag::new(tag_type));
+    }
+
+    let tag = tagged_file
+        .primary_tag_mut()
+        .expect("tag was just inserted if missing");
+    tag.remove_key(&ItemKey::Lyrics);
+    tag.insert(TagItem::new(
+        ItemKey::Lyrics,
+        ItemValue::Text(lyrics_content.to_string()),
+    ));
+
+    let mut write_options = WriteOptions::new();
+    if tag_type == TagType::Id3v2 {
+        // lofty 0.21 writes a single 0x00 terminator byte for UTF-16 APIC frames when
+        // description is None (including empty descriptions decoded back as None),
+        // which breaks subsequent UTF-16 BOM reads unless normalized to Some("").
+        for idx in 0..tag.pictures().len() {
+            if tag.pictures()[idx].description().is_none() {
+                let mut pic = tag.pictures()[idx].clone();
+                pic.set_description(Some(String::new()));
+                tag.set_picture(idx, pic);
+            }
+        }
+        write_options.use_id3v23(true);
+    }
+    tag.save_to_path(path, write_options)?;
+    Ok(())
+}
+
+pub fn fetch_video_lyrics_info(
+    ytdlp_path: &str,
+    video_url_or_id: &str,
+) -> Option<YtdlpVideoLyricsInfo> {
+    let trimmed = video_url_or_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://www.youtube.com/watch?v={}", trimmed)
+    };
+
+    let output = Command::new(ytdlp_path)
+        .arg("--dump-json")
+        .arg("--skip-download")
+        .arg("--no-warnings")
+        .arg("--no-playlist")
+        .arg(&url)
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<YtdlpVideoLyricsInfo>(&output.stdout).ok()
+}
+
 /// Writes companion `.lrc` file inside a `lyrics/` subdirectory alongside the given audio file path.
 pub fn save_lrc_file(path: &Path, content: &str) -> anyhow::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
@@ -816,5 +1004,112 @@ mod tests {
         assert_eq!(read_back, lrc_content);
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    fn write_minimal_mp3(path: &Path) {
+        let mut frame = vec![0u8; 417 * 2];
+        for off in [0usize, 417usize] {
+            frame[off] = 0xFF;
+            frame[off + 1] = 0xFB;
+            frame[off + 2] = 0x90;
+            frame[off + 3] = 0x00;
+        }
+        std::fs::write(path, &frame).unwrap();
+    }
+
+    #[test]
+    fn test_read_track_metadata_from_tags_and_filename_fallback() {
+        let root = std::env::temp_dir().join(format!("retro_test_meta_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let tagged_mp3 = root.join("Ignored - Filename.mp3");
+        write_minimal_mp3(&tagged_mp3);
+        tag_file(
+            &tagged_mp3,
+            &["Duumu".to_string(), "ÊMIA".to_string()],
+            "Forward",
+            Some("Forward EP"),
+            "https://www.youtube.com/watch?v=Ba_n0eHnNDc",
+            None,
+        )
+        .unwrap();
+
+        let meta = read_track_metadata(&tagged_mp3);
+        assert_eq!(meta.artists, vec!["Duumu".to_string(), "ÊMIA".to_string()]);
+        assert_eq!(meta.title, "Forward");
+        assert_eq!(meta.album.as_deref(), Some("Forward EP"));
+        assert_eq!(
+            meta.video_url.as_deref(),
+            Some("https://www.youtube.com/watch?v=Ba_n0eHnNDc")
+        );
+
+        let untagged_mp3 = root.join("Summer Was Fun, Q'AILA - Hold On.mp3");
+        write_minimal_mp3(&untagged_mp3);
+        let fallback_meta = read_track_metadata(&untagged_mp3);
+        assert_eq!(
+            fallback_meta.artists,
+            vec!["Summer Was Fun".to_string(), "Q'AILA".to_string()]
+        );
+        assert_eq!(fallback_meta.title, "Hold On");
+        assert_eq!(fallback_meta.video_url, None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_embed_lyrics_only_preserves_existing_tags_and_artwork() {
+        use lofty::file::TaggedFileExt;
+        use lofty::picture::{MimeType, Picture, PictureType};
+        use lofty::probe::Probe;
+        use lofty::tag::{Accessor, ItemKey, ItemValue, TagExt};
+
+        let root = std::env::temp_dir().join(format!("retro_test_embed_only_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mp3 = root.join("Track.mp3");
+        write_minimal_mp3(&mp3);
+        tag_file(
+            &mp3,
+            &["Taylor Swift".to_string()],
+            "willow",
+            Some("evermore"),
+            "https://www.youtube.com/watch?v=RsEZmictANA",
+            Some("old plain lyrics"),
+        )
+        .unwrap();
+
+        {
+            let mut tf = Probe::open(&mp3).unwrap().read().unwrap();
+            let tag = tf.primary_tag_mut().unwrap();
+            tag.push_picture(Picture::new_unchecked(
+                PictureType::CoverFront,
+                Some(MimeType::Jpeg),
+                Some(String::new()),
+                vec![0xFF, 0xD8, 0xFF, 0xD9],
+            ));
+            let mut opts = lofty::config::WriteOptions::new();
+            opts.use_id3v23(true);
+            tag.save_to_path(&mp3, opts).unwrap();
+        }
+
+        embed_lyrics_only(&mp3, "[00:12.15] <00:12.15>Updated").unwrap();
+
+        let tf = Probe::open(&mp3).unwrap().read().unwrap();
+        let tag = tf.primary_tag().unwrap();
+        assert_eq!(tag.artist().as_deref(), Some("Taylor Swift"));
+        assert_eq!(tag.title().as_deref(), Some("willow"));
+        assert_eq!(tag.album().as_deref(), Some("evermore"));
+        assert_eq!(tag.pictures().len(), 1);
+        let woas = tag.get(&ItemKey::AudioSourceUrl).and_then(|item| match item.value() {
+            ItemValue::Locator(s) | ItemValue::Text(s) => Some(s.as_str()),
+            _ => None,
+        });
+        assert_eq!(woas, Some("https://www.youtube.com/watch?v=RsEZmictANA"));
+        let lyrics_items: Vec<_> = tag.get_strings(&ItemKey::Lyrics).collect();
+        assert_eq!(lyrics_items, vec!["[00:12.15] <00:12.15>Updated"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

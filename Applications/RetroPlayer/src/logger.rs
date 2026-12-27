@@ -33,6 +33,7 @@ pub enum EntryId {
     Player,
     Streaming,
     LyricsLayer,
+    LyricsBackfill,
 }
 
 pub static LOGGER: LazyLock<Arc<Mutex<Log<EntryId>>>> = LazyLock::new(|| {

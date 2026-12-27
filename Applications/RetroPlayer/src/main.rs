@@ -35,7 +35,7 @@ use presence::*;
 use views::*;
 
 use crate::{
-    handlers::trigger_recommendation_refresh,
+    handlers::{trigger_lyrics_backfill, trigger_recommendation_refresh},
     streaming::{session::StreamingEvent, ytdlp},
     views::{control::ControlView, log::LogView, streaming::StreamingView},
 };
@@ -177,6 +177,7 @@ fn main() {
     let mut search = SearchBox::new();
     let mut recommendations =
         new_recommendations_grid(configuration!().streaming.recommendations_per_fetch);
+    let active_playlist_dir = playlist_paths.get(selected_playlist).cloned();
     let mut playlist_dropdown = PlaylistDropdown::new(playlist_paths, selected_playlist);
     let mut streaming_session = streaming::StreamingSession::with_batch_size(
         configuration!().streaming.recommendations_per_fetch,
@@ -189,6 +190,7 @@ fn main() {
             streaming::RefreshMode::UiAndPool,
         );
     }
+    trigger_lyrics_backfill(&streaming_session, &player, active_playlist_dir.as_deref());
 
     let mut null_component = retro_engine::components::Null::disabled();
     let mut null_component_2 = retro_engine::components::Null::disabled();
@@ -210,6 +212,7 @@ fn main() {
     };
     let mut next_track_id: u64 = 1;
     let mut active_track_id: Option<u64> = None;
+    let mut active_track_duration_ms: u64 = 0;
 
     while running {
         terminal.poll(100);
@@ -263,6 +266,7 @@ fn main() {
                 next_track_id = next_track_id.wrapping_add(1).max(1);
                 active_track_id = Some(track_id);
                 let duration_ms = duration.as_millis() as u64;
+                active_track_duration_ms = duration_ms;
                 if let Some(lyrics) = crate::streaming::load_lyrics_for_track(
                     std::path::Path::new(path),
                     Some(duration_ms),
@@ -479,6 +483,47 @@ fn main() {
                     streaming_coordinator.is_downloading = false;
                     if let Some(entry) = logger!().get_entry(EntryId::Streaming) {
                         entry.fail(format!("Failed to download {}: {}", key, err));
+                    }
+                }
+                StreamingEvent::LyricsBackfillStarted { total, .. } => {
+                    logger!().add_entry(
+                        EntryId::LyricsBackfill,
+                        Entry::new(format!("Checking lyrics for {} tracks...", total)),
+                    );
+                }
+                StreamingEvent::LyricsBackfillUpdated { path, .. } => {
+                    if let (Some((_, current_path)), Some(tid)) = (player.current(), active_track_id)
+                        && std::path::Path::new(current_path) == path.as_path()
+                        && let Some(lyrics) = crate::streaming::load_lyrics_for_track(
+                            &path,
+                            Some(active_track_duration_ms),
+                        )
+                    {
+                        overlay_bridge.set_track(
+                            tid,
+                            lyrics.granularity,
+                            lyrics.lines,
+                            active_track_duration_ms,
+                        );
+                    }
+                }
+                StreamingEvent::LyricsBackfillFinished {
+                    checked,
+                    updated,
+                    skipped,
+                    failed,
+                    ..
+                } => {
+                    if let Some(entry) = logger!().get_entry(EntryId::LyricsBackfill) {
+                        let summary = format!(
+                            "Lyrics backfill finished: {} checked, {} updated, {} skipped, {} failed",
+                            checked, updated, skipped, failed
+                        );
+                        if failed > 0 && updated == 0 {
+                            entry.fail(summary);
+                        } else {
+                            entry.complete(summary);
+                        }
                     }
                 }
             }

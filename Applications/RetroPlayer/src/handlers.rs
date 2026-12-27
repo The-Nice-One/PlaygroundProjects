@@ -246,6 +246,63 @@ pub fn trigger_recommendation_refresh(
     streaming.refresh_recommendations(library, config, mbid_cache_path, mode);
 }
 
+pub fn trigger_lyrics_backfill(
+    streaming: &StreamingSession,
+    player: &PlayerSession,
+    playlist_dir: Option<&str>,
+) {
+    let config = configuration!();
+    let lyrics_cfg = config.lyrics.clone();
+    let ytdlp_path = config.streaming.ytdlp_path.clone();
+    drop(config);
+
+    if !lyrics_cfg.enabled || (!lyrics_cfg.backfill_missing && !lyrics_cfg.backfill_recommendations)
+    {
+        return;
+    }
+
+    let mut targets: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            targets.push(p);
+        }
+    };
+
+    if lyrics_cfg.backfill_missing {
+        if let Some((_, cur)) = player.current() {
+            push_unique(PathBuf::from(cur));
+        }
+        for path in player.songs.values() {
+            push_unique(PathBuf::from(path));
+        }
+    }
+
+    if lyrics_cfg.backfill_recommendations
+        && let Some(dir) = playlist_dir.filter(|d| !d.is_empty())
+    {
+        let rec_dir = PathBuf::from(dir).join("recommendations");
+        if let Ok(entries) = std::fs::read_dir(&rec_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| !n.starts_with('.') && crate::player::is_allowed_audio_file(n))
+                        .unwrap_or(false)
+                {
+                    push_unique(p);
+                }
+            }
+        }
+    }
+
+    let cache_path = PROJECT_DIRECTORY
+        .data_dir()
+        .join("lyrics_backfill_cache.json");
+    streaming.start_lyrics_backfill(targets, ytdlp_path, lyrics_cfg, cache_path);
+}
+
 pub fn handle_search_controls(
     search: &mut SearchBox,
     recommendations: &mut Grid,
@@ -459,6 +516,7 @@ pub fn handle_playlist_controls(
         player,
         crate::streaming::RefreshMode::UiAndPool,
     );
+    trigger_lyrics_backfill(streaming, player, Some(&path));
 
     if configuration!().restore_last_playlist
         && let Err(e) = save_last_playlist(path)

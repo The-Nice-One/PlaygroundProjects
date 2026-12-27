@@ -275,25 +275,93 @@ fn read_embedded_lyrics(audio_path: &std::path::Path) -> Option<String> {
     None
 }
 
-/// Loads local synced lyrics from companion `.lrc` files or embedded audio tags.
-pub fn load_lyrics_for_track(
-    audio_path: &std::path::Path,
-    duration_ms: Option<u64>,
-) -> Option<TrackLyrics> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalLyricsState {
+    Missing,
+    Instrumental,
+    Granularity(SyncGranularity),
+}
+
+fn read_raw_local_lyrics(audio_path: &std::path::Path) -> Option<(String, &'static str)> {
     let parent = audio_path.parent().unwrap_or(std::path::Path::new("."));
     let stem = audio_path.file_stem()?.to_string_lossy();
     let subdir_lrc = parent.join("lyrics").join(format!("{}.lrc", stem));
     let sidecar_lrc = parent.join(format!("{}.lrc", stem));
 
-    let (raw_content, source) = if let Ok(text) = std::fs::read_to_string(&subdir_lrc) {
-        (text, "lrc_subdir")
-    } else if let Ok(text) = std::fs::read_to_string(&sidecar_lrc) {
-        (text, "lrc_sidecar")
-    } else if let Some(text) = read_embedded_lyrics(audio_path) {
-        (text, "embedded_tag")
-    } else {
-        return None;
+    if let Ok(text) = std::fs::read_to_string(&subdir_lrc)
+        && !text.trim().is_empty()
+    {
+        return Some((text, "lrc_subdir"));
+    }
+    if let Ok(text) = std::fs::read_to_string(&sidecar_lrc)
+        && !text.trim().is_empty()
+    {
+        return Some((text, "lrc_sidecar"));
+    }
+    if let Some(text) = read_embedded_lyrics(audio_path)
+        && !text.trim().is_empty()
+    {
+        return Some((text, "embedded_tag"));
+    }
+    None
+}
+
+pub fn inspect_local_lyrics_state(audio_path: &std::path::Path) -> LocalLyricsState {
+    let Some((raw_content, _)) = read_raw_local_lyrics(audio_path) else {
+        return LocalLyricsState::Missing;
     };
+    let lines = parse_lrc_text(&raw_content);
+    if is_instrumental_only(&lines) {
+        return LocalLyricsState::Instrumental;
+    }
+    if lines.is_empty() {
+        return LocalLyricsState::Granularity(SyncGranularity::Plain);
+    }
+    let has_words = lines.iter().any(|l| !l.sub_units.is_empty());
+    LocalLyricsState::Granularity(if has_words {
+        SyncGranularity::Word
+    } else {
+        SyncGranularity::Sentence
+    })
+}
+
+pub fn should_attempt_upgrade(state: LocalLyricsState, prefer_synced: bool) -> bool {
+    match state {
+        LocalLyricsState::Missing => true,
+        LocalLyricsState::Instrumental => false,
+        LocalLyricsState::Granularity(g) => prefer_synced && g < SyncGranularity::Word,
+    }
+}
+
+pub fn is_strict_upgrade(existing: LocalLyricsState, fetched: &TrackLyrics) -> bool {
+    match existing {
+        LocalLyricsState::Missing => true,
+        LocalLyricsState::Instrumental => false,
+        LocalLyricsState::Granularity(existing_g) => {
+            !fetched.is_instrumental && fetched.granularity > existing_g
+        }
+    }
+}
+
+pub fn state_to_backfill_status(
+    state: LocalLyricsState,
+) -> Option<crate::streaming::cache::BackfillStatus> {
+    use crate::streaming::cache::BackfillStatus;
+    match state {
+        LocalLyricsState::Missing => Some(BackfillStatus::NotFound),
+        LocalLyricsState::Granularity(SyncGranularity::Plain) => Some(BackfillStatus::Plain),
+        LocalLyricsState::Granularity(SyncGranularity::Sentence) => Some(BackfillStatus::Sentence),
+        _ => None,
+    }
+}
+
+/// Loads local synced lyrics from companion `.lrc` files or embedded audio tags.
+pub fn load_lyrics_for_track(
+    audio_path: &std::path::Path,
+    duration_ms: Option<u64>,
+) -> Option<TrackLyrics> {
+    let stem = audio_path.file_stem()?.to_string_lossy();
+    let (raw_content, source) = read_raw_local_lyrics(audio_path)?;
 
     let mut lines = parse_lrc_text(&raw_content);
     if lines.is_empty() || is_instrumental_only(&lines) {
@@ -440,7 +508,7 @@ fn lrclib_record_to_track_lyrics(
 }
 
 // ============================================================================
-// Lrcmux Provider (Musixmatch / KuGou Word & Line-Level Aggregator)
+// Lrcmux Provider (YouTube Music / Deezer / KuGou / NetEase / Genius Aggregator)
 // ============================================================================
 
 #[derive(Debug, Deserialize)]
@@ -449,6 +517,8 @@ struct LrcmuxResponse {
     pub meta: Option<LrcmuxMeta>,
     #[serde(default)]
     pub lines: Option<Vec<LrcmuxLineItem>>,
+    #[serde(default)]
+    pub plain: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -460,7 +530,8 @@ struct LrcmuxMeta {
 #[derive(Debug, Deserialize)]
 struct LrcmuxLineItem {
     pub text: String,
-    pub start: u64,
+    #[serde(default)]
+    pub start: Option<u64>,
     #[serde(default)]
     pub end: Option<u64>,
     #[serde(default)]
@@ -475,7 +546,108 @@ struct LrcmuxWordItem {
     pub end: Option<u64>,
 }
 
-/// Queries Lrcmux public aggregator for word-level and line-level lyrics.
+fn lrcmux_response_to_track_lyrics(
+    resp: LrcmuxResponse,
+    artist: &str,
+    title: &str,
+) -> Option<TrackLyrics> {
+    let level = resp
+        .meta
+        .as_ref()
+        .and_then(|m| m.level.as_deref())
+        .unwrap_or("");
+    let is_plain_meta = level.eq_ignore_ascii_case("plain");
+
+    if let Some(line_items) = resp.lines.filter(|items| !items.is_empty()) {
+        if !is_plain_meta && line_items.iter().any(|item| item.start.is_some()) {
+            let is_word_level = level.eq_ignore_ascii_case("word");
+            let mut lines = Vec::new();
+            let mut plain_accum = String::new();
+
+            for item in line_items {
+                let Some(start_ms) = item.start else {
+                    continue;
+                };
+                let mut sub_units = Vec::new();
+                if let Some(words) = item.words {
+                    for w in words {
+                        sub_units.push(TimedUnit {
+                            text: w.text,
+                            start_ms: w.start,
+                            end_ms: w.end.unwrap_or(w.start),
+                        });
+                    }
+                }
+
+                plain_accum.push_str(&item.text);
+                plain_accum.push('\n');
+
+                lines.push(LyricLine {
+                    text: item.text,
+                    start_ms,
+                    end_ms: item.end.unwrap_or(start_ms),
+                    sub_units,
+                });
+            }
+
+            if !lines.is_empty() {
+                let granularity =
+                    if is_word_level && lines.iter().any(|l| !l.sub_units.is_empty()) {
+                        SyncGranularity::Word
+                    } else {
+                        SyncGranularity::Sentence
+                    };
+
+                return Some(TrackLyrics {
+                    artist: artist.to_string(),
+                    title: title.to_string(),
+                    granularity,
+                    is_instrumental: false,
+                    lines,
+                    plain_text: plain_accum.trim().to_string(),
+                    source: "lrcmux".to_string(),
+                    offset_ms: 0,
+                });
+            }
+        } else {
+            let plain_text = line_items
+                .into_iter()
+                .map(|l| l.text.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !plain_text.is_empty() {
+                return Some(TrackLyrics {
+                    artist: artist.to_string(),
+                    title: title.to_string(),
+                    granularity: SyncGranularity::Plain,
+                    is_instrumental: false,
+                    lines: Vec::new(),
+                    plain_text,
+                    source: "lrcmux".to_string(),
+                    offset_ms: 0,
+                });
+            }
+        }
+    }
+
+    if let Some(plain) = resp.plain.filter(|p| !p.trim().is_empty()) {
+        return Some(TrackLyrics {
+            artist: artist.to_string(),
+            title: title.to_string(),
+            granularity: SyncGranularity::Plain,
+            is_instrumental: false,
+            lines: Vec::new(),
+            plain_text: plain.trim().to_string(),
+            source: "lrcmux".to_string(),
+            offset_ms: 0,
+        });
+    }
+
+    None
+}
+
+/// Queries Lrcmux public aggregator across all enabled providers.
 fn fetch_lrcmux(artist: &str, title: &str) -> Option<TrackLyrics> {
     let resp: LrcmuxResponse = http_agent()
         .get("https://api.lrcmux.dev/get")
@@ -483,128 +655,886 @@ fn fetch_lrcmux(artist: &str, title: &str) -> Option<TrackLyrics> {
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .query("artist", artist)
         .query("title", title)
-        .query("sources", "musixmatch,kugou,netease")
         .query("format", "json")
         .call()
         .ok()?
         .into_json()
         .ok()?;
 
-    let line_items = resp.lines?;
-    if line_items.is_empty() {
-        return None;
-    }
+    lrcmux_response_to_track_lyrics(resp, artist, title)
+}
 
-    let is_word_level = resp
-        .meta
-        .as_ref()
-        .and_then(|m| m.level.as_deref())
-        .map(|lvl| lvl.eq_ignore_ascii_case("word"))
-        .unwrap_or(false);
+// ============================================================================
+// Query Normalization & Multi-Tier Cascade Orchestrator
+// ============================================================================
 
-    let mut lines = Vec::new();
-    let mut plain_accum = String::new();
+#[derive(Debug, Clone)]
+pub struct LyricsQuery<'a> {
+    pub artists: &'a [String],
+    pub title: &'a str,
+    pub album: Option<&'a str>,
+    pub duration_secs: Option<f64>,
+    pub video_url_or_id: Option<&'a str>,
+    pub ytdlp_path: Option<&'a str>,
+    #[allow(dead_code)]
+    pub apple_developer_token: Option<&'a str>,
+    pub genius_access_token: Option<&'a str>,
+}
 
-    for item in line_items {
-        let mut sub_units = Vec::new();
-        if let Some(words) = item.words {
-            for w in words {
-                sub_units.push(TimedUnit {
-                    text: w.text,
-                    start_ms: w.start,
-                    end_ms: w.end.unwrap_or(w.start),
-                });
+fn deaccent_str(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            let folded = crate::streaming::recommend::deaccent_char(c);
+            if c.is_uppercase() {
+                folded.to_ascii_uppercase()
+            } else {
+                folded
+            }
+        })
+        .collect()
+}
+
+fn is_instrumental_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("instrumental") || lower.contains("karaoke") || lower.contains("off vocal")
+}
+
+fn strip_version_suffixes(title: &str) -> String {
+    const KEYWORDS: &[&str] = &[
+        "remix", "mix", "edit", "live", "acoustic", "stripped", "version", "remaster",
+        "sped up", "slowed", "feat.", "ft.", "radio", "extended", "explicit", "clean",
+        "monstercat", "lyric",
+    ];
+    let mut current = title.trim().to_string();
+    loop {
+        let mut changed = false;
+        for (open, close) in [('(', ')'), ('[', ']')] {
+            if current.ends_with(close)
+                && let Some(idx) = current.rfind(open)
+            {
+                let inner = current[idx + 1..current.len() - 1].to_ascii_lowercase();
+                if KEYWORDS.iter().any(|kw| inner.contains(kw)) {
+                    current = current[..idx].trim_end().to_string();
+                    changed = true;
+                }
             }
         }
+        if !changed
+            && let Some(idx) = current.rfind(" - ")
+        {
+            let suffix = current[idx + 3..].to_ascii_lowercase();
+            if KEYWORDS.iter().any(|kw| suffix.contains(kw)) {
+                current = current[..idx].trim_end().to_string();
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    current
+}
 
-        plain_accum.push_str(&item.text);
-        plain_accum.push('\n');
+pub fn build_query_variants(artists: &[String], title: &str) -> Vec<(String, String)> {
+    use std::collections::HashSet;
 
+    let mut artist_forms = Vec::new();
+    if let Some(first) = artists.first() {
+        let trimmed = first.trim();
+        if !trimmed.is_empty() {
+            artist_forms.push(trimmed.to_string());
+            let folded = deaccent_str(trimmed);
+            if folded != trimmed {
+                artist_forms.push(folded);
+            }
+        }
+    }
+    if artists.len() > 1 {
+        let joined = artists.join(" & ");
+        artist_forms.push(joined.clone());
+        let folded = deaccent_str(&joined);
+        if folded != joined {
+            artist_forms.push(folded);
+        }
+    }
+
+    let mut exact_titles = vec![title.trim().to_string()];
+    let folded_title = deaccent_str(title.trim());
+    if folded_title != exact_titles[0] {
+        exact_titles.push(folded_title);
+    }
+
+    let mut stripped_titles = Vec::new();
+    if !is_instrumental_title(title) {
+        let stripped = strip_version_suffixes(title);
+        if !stripped.is_empty() && !exact_titles.contains(&stripped) {
+            let folded_stripped = deaccent_str(&stripped);
+            stripped_titles.push(stripped);
+            if !stripped_titles.contains(&folded_stripped) {
+                stripped_titles.push(folded_stripped);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for title_group in [&exact_titles, &stripped_titles] {
+        for t in title_group {
+            for a in &artist_forms {
+                let key = (a.to_ascii_lowercase(), t.to_ascii_lowercase());
+                if seen.insert(key) {
+                    out.push((a.clone(), t.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn candidate_rank(lyrics: &TrackLyrics) -> u8 {
+    if lyrics.is_instrumental {
+        return 2;
+    }
+    match lyrics.granularity {
+        SyncGranularity::Plain => 1,
+        SyncGranularity::Sentence => 3,
+        SyncGranularity::Word => 4,
+        SyncGranularity::Syllable => 5,
+    }
+}
+
+fn consider_candidate(best: &mut Option<TrackLyrics>, cand: TrackLyrics) {
+    let replace = match best {
+        None => true,
+        Some(existing) => candidate_rank(&cand) > candidate_rank(existing),
+    };
+    if replace {
+        *best = Some(cand);
+    }
+}
+
+// ============================================================================
+// YouTube Manual Captions & Description Provider
+// ============================================================================
+
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+fn select_best_subtitle_track<'a>(
+    subtitles: &'a std::collections::HashMap<
+        String,
+        Vec<crate::streaming::ytdlp::YtdlpSubtitleFormat>,
+    >,
+) -> Option<(&'a str, &'a crate::streaming::ytdlp::YtdlpSubtitleFormat)> {
+    let mut best: Option<(u8, &'a str, &'a crate::streaming::ytdlp::YtdlpSubtitleFormat)> = None;
+    for (lang, formats) in subtitles {
+        let lower_lang = lang.to_ascii_lowercase();
+        if lower_lang == "live_chat" || lower_lang == "rechat" {
+            continue;
+        }
+        let lang_rank: u8 = if lower_lang == "en" {
+            3
+        } else if lower_lang.starts_with("en-") || lower_lang.starts_with("en_") {
+            2
+        } else {
+            1
+        };
+        for fmt in formats {
+            if fmt.url.trim().is_empty() {
+                continue;
+            }
+            let fmt_rank: u8 = match fmt.ext.to_ascii_lowercase().as_str() {
+                "json3" => 3,
+                "vtt" => 2,
+                "srt" => 1,
+                _ => 0,
+            };
+            if fmt_rank == 0 {
+                continue;
+            }
+            let score = lang_rank * 10 + fmt_rank;
+            if best.map_or(true, |(b_score, _, _)| score > b_score) {
+                best = Some((score, lang.as_str(), fmt));
+            }
+        }
+    }
+    best.map(|(_, lang, fmt)| (lang, fmt))
+}
+
+#[derive(Deserialize)]
+struct Json3File {
+    #[serde(default)]
+    events: Vec<Json3Event>,
+}
+
+#[derive(Deserialize)]
+struct Json3Event {
+    #[serde(default, rename = "tStartMs")]
+    t_start_ms: Option<u64>,
+    #[serde(default, rename = "dDurationMs")]
+    d_duration_ms: Option<u64>,
+    #[serde(default)]
+    segs: Vec<Json3Seg>,
+}
+
+#[derive(Deserialize)]
+struct Json3Seg {
+    #[serde(default)]
+    utf8: String,
+    #[serde(default, rename = "tOffsetMs")]
+    t_offset_ms: Option<u64>,
+}
+
+fn parse_youtube_json3(json_body: &str) -> (Vec<LyricLine>, SyncGranularity) {
+    let Ok(parsed) = serde_json::from_str::<Json3File>(json_body) else {
+        return (Vec::new(), SyncGranularity::Sentence);
+    };
+    let mut lines = Vec::new();
+    let mut has_word_offsets = false;
+    for ev in parsed.events {
+        let Some(start_ms) = ev.t_start_ms else {
+            continue;
+        };
+        if ev.segs.is_empty() {
+            continue;
+        }
+        let mut line_text = String::new();
+        let mut sub_units = Vec::new();
+        let event_has_offsets =
+            ev.segs.len() > 1 && ev.segs.iter().any(|s| s.t_offset_ms.unwrap_or(0) > 0);
+        for seg in ev.segs {
+            let cleaned = seg.utf8.replace('\n', " ");
+            if cleaned.trim().is_empty() {
+                continue;
+            }
+            if event_has_offsets {
+                let seg_start = start_ms.saturating_add(seg.t_offset_ms.unwrap_or(0));
+                sub_units.push(TimedUnit {
+                    text: normalize_word_spacing(&cleaned),
+                    start_ms: seg_start,
+                    end_ms: seg_start,
+                });
+            }
+            line_text.push_str(&cleaned);
+        }
+        let trimmed = line_text.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !sub_units.is_empty() {
+            has_word_offsets = true;
+        }
+        let end_ms = ev
+            .d_duration_ms
+            .map(|d| start_ms.saturating_add(d))
+            .unwrap_or(start_ms);
         lines.push(LyricLine {
-            text: item.text,
-            start_ms: item.start,
-            end_ms: item.end.unwrap_or(item.start),
+            text: trimmed,
+            start_ms,
+            end_ms,
             sub_units,
         });
     }
-
-    let granularity = if is_word_level && lines.iter().any(|l| !l.sub_units.is_empty()) {
+    finalize_line_timings(&mut lines, None);
+    let gran = if has_word_offsets {
         SyncGranularity::Word
     } else {
         SyncGranularity::Sentence
     };
+    (lines, gran)
+}
+
+fn parse_caption_timestamp_ms(raw: &str) -> Option<u64> {
+    let token = raw.split_whitespace().next()?.trim().replace(',', ".");
+    let parts: Vec<&str> = token.split(':').collect();
+    let (h, m, s_frac) = match parts.as_slice() {
+        [m, s] => (0u64, m.parse::<u64>().ok()?, *s),
+        [h, m, s] => (h.parse::<u64>().ok()?, m.parse::<u64>().ok()?, *s),
+        _ => return None,
+    };
+    let (sec_str, frac_str) = s_frac.split_once('.').unwrap_or((s_frac, "0"));
+    let secs: u64 = sec_str.parse().ok()?;
+    let millis: u64 = match frac_str.len() {
+        0 => 0,
+        1 => frac_str.parse::<u64>().ok()? * 100,
+        2 => frac_str.parse::<u64>().ok()? * 10,
+        _ => frac_str[..3].parse::<u64>().ok()?,
+    };
+    Some(h * 3_600_000 + m * 60_000 + secs * 1000 + millis)
+}
+
+fn strip_html_tags_and_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn parse_vtt_or_srt(raw: &str) -> Vec<LyricLine> {
+    let mut lines = Vec::new();
+    let mut current_start: Option<u64> = None;
+    let mut current_text = Vec::new();
+    let mut skip_block = false;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if let Some(start_ms) = current_start.take() {
+                let text = current_text.join(" ").trim().to_string();
+                if !text.is_empty() {
+                    lines.push(LyricLine {
+                        text,
+                        start_ms,
+                        end_ms: start_ms,
+                        sub_units: Vec::new(),
+                    });
+                }
+                current_text.clear();
+            }
+            skip_block = false;
+            continue;
+        }
+        if skip_block
+            || trimmed.starts_with("WEBVTT")
+            || trimmed.starts_with("Kind:")
+            || trimmed.starts_with("Language:")
+        {
+            continue;
+        }
+        if trimmed.starts_with("NOTE") || trimmed.starts_with("STYLE") {
+            skip_block = true;
+            continue;
+        }
+        if let Some((left, _right)) = trimmed.split_once("-->")
+            && let Some(ts) = parse_caption_timestamp_ms(left.trim())
+        {
+            current_start = Some(ts);
+            current_text.clear();
+            continue;
+        }
+        if current_start.is_none() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if current_start.is_some() {
+            let cleaned = strip_html_tags_and_entities(trimmed);
+            let cleaned_trimmed = cleaned.trim();
+            if !cleaned_trimmed.is_empty() {
+                current_text.push(cleaned_trimmed.to_string());
+            }
+        }
+    }
+    if let Some(start_ms) = current_start.take() {
+        let text = current_text.join(" ").trim().to_string();
+        if !text.is_empty() {
+            lines.push(LyricLine {
+                text,
+                start_ms,
+                end_ms: start_ms,
+                sub_units: Vec::new(),
+            });
+        }
+    }
+    finalize_line_timings(&mut lines, None);
+    lines
+}
+
+fn extract_lyrics_from_description(description: &str) -> Option<String> {
+    let raw_lines: Vec<&str> = description.lines().collect();
+    if let Some(marker_idx) = raw_lines.iter().position(|l| {
+        let norm = l.trim().trim_end_matches(':').to_ascii_lowercase();
+        norm == "lyrics" || norm == "[lyrics]"
+    }) {
+        let mut collected = Vec::new();
+        for line in &raw_lines[marker_idx + 1..] {
+            let t = line.trim();
+            let lower = t.to_ascii_lowercase();
+            if lower.contains("http://")
+                || lower.contains("https://")
+                || lower.starts_with("credits:")
+                || lower.starts_with("follow ")
+                || lower.starts_with("provided to youtube by")
+                || lower.starts_with("auto-generated by youtube")
+            {
+                break;
+            }
+            collected.push(t);
+        }
+        let body = collected.join("\n").trim().to_string();
+        let non_empty = body.lines().filter(|l| !l.trim().is_empty()).count();
+        if non_empty >= 4 {
+            return Some(body);
+        }
+    }
+
+    let mut clean_paras = Vec::new();
+    for para in description.split("\n\n") {
+        let p_lines: Vec<&str> = para
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if p_lines.len() < 2 {
+            continue;
+        }
+        let has_noise = p_lines.iter().any(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("http://")
+                || low.contains("https://")
+                || low.starts_with("written by:")
+                || low.starts_with("produced by:")
+                || low.starts_with("mixed")
+                || low.starts_with("directed by:")
+                || low.starts_with("follow ")
+                || (l.len() >= 5
+                    && l.chars().take(2).all(|c| c.is_ascii_digit())
+                    && l.as_bytes().get(2) == Some(&b':'))
+        });
+        if !has_noise {
+            clean_paras.push(p_lines.join("\n"));
+        }
+    }
+    let joined = clean_paras.join("\n\n");
+    let non_empty: Vec<&str> = joined.lines().filter(|l| !l.trim().is_empty()).collect();
+    if non_empty.len() >= 6 {
+        let avg_len = non_empty.iter().map(|l| l.len()).sum::<usize>() / non_empty.len();
+        if avg_len <= 80 {
+            return Some(joined);
+        }
+    }
+    None
+}
+
+fn fetch_youtube_captions_or_description(
+    artist: &str,
+    title: &str,
+    video_url_or_id: &str,
+    ytdlp_path: &str,
+    allow_plain_description: bool,
+) -> Option<TrackLyrics> {
+    let info = crate::streaming::ytdlp::fetch_video_lyrics_info(ytdlp_path, video_url_or_id)?;
+
+    if let Some((_lang, fmt)) = select_best_subtitle_track(&info.subtitles)
+        && let Ok(resp) = http_agent()
+            .get(&fmt.url)
+            .set("User-Agent", USER_AGENT)
+            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .call()
+        && let Ok(body) = resp.into_string()
+    {
+        let (lines, granularity) = if fmt.ext.eq_ignore_ascii_case("json3") {
+            parse_youtube_json3(&body)
+        } else {
+            (parse_vtt_or_srt(&body), SyncGranularity::Sentence)
+        };
+        if lines.len() >= 2 && !is_instrumental_only(&lines) {
+            let plain_text = lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Some(TrackLyrics {
+                artist: artist.to_string(),
+                title: title.to_string(),
+                granularity,
+                is_instrumental: false,
+                lines,
+                plain_text,
+                source: "youtube_captions".to_string(),
+                offset_ms: 0,
+            });
+        }
+    }
+
+    if allow_plain_description
+        && let Some(desc) = info.description.as_deref()
+        && let Some(plain) = extract_lyrics_from_description(desc)
+    {
+        return Some(TrackLyrics {
+            artist: artist.to_string(),
+            title: title.to_string(),
+            granularity: SyncGranularity::Plain,
+            is_instrumental: false,
+            lines: Vec::new(),
+            plain_text: plain,
+            source: "youtube_description".to_string(),
+            offset_ms: 0,
+        });
+    }
+
+    None
+}
+
+// ============================================================================
+// Genius Plain Lyrics Fallback Provider
+// ============================================================================
+
+#[derive(Deserialize)]
+struct GeniusApiSearchResponse {
+    #[serde(default)]
+    response: GeniusApiSearchInner,
+}
+
+#[derive(Deserialize, Default)]
+struct GeniusApiSearchInner {
+    #[serde(default)]
+    hits: Vec<GeniusHit>,
+}
+
+#[derive(Deserialize)]
+struct GeniusMultiSearchResponse {
+    #[serde(default)]
+    response: GeniusMultiSearchInner,
+}
+
+#[derive(Deserialize, Default)]
+struct GeniusMultiSearchInner {
+    #[serde(default)]
+    sections: Vec<GeniusMultiSection>,
+}
+
+#[derive(Deserialize)]
+struct GeniusMultiSection {
+    #[serde(default, rename = "type")]
+    section_type: String,
+    #[serde(default)]
+    hits: Vec<GeniusHit>,
+}
+
+#[derive(Deserialize)]
+struct GeniusHit {
+    #[serde(default, rename = "type")]
+    hit_type: Option<String>,
+    #[serde(default)]
+    result: Option<GeniusSongResult>,
+}
+
+#[derive(Deserialize)]
+struct GeniusSongResult {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    artist_names: Option<String>,
+    #[serde(default)]
+    primary_artist: Option<GeniusPrimaryArtist>,
+}
+
+#[derive(Deserialize)]
+struct GeniusPrimaryArtist {
+    #[serde(default)]
+    name: String,
+}
+
+fn strip_parenthetical_alias(s: &str) -> String {
+    if let Some(idx) = s.find('(') {
+        s[..idx].trim().to_string()
+    } else {
+        s.trim().to_string()
+    }
+}
+
+fn genius_artist_and_title_match(
+    target_artists: &[String],
+    target_title: &str,
+    hit_artist: &str,
+    hit_title: &str,
+) -> bool {
+    let clean_hit_artist = deaccent_str(&strip_parenthetical_alias(hit_artist));
+    let artist_ok = target_artists.iter().any(|a| {
+        let folded = deaccent_str(a);
+        crate::streaming::recommend::artists_match(&folded, &clean_hit_artist)
+            || crate::streaming::recommend::artists_match(&folded, &deaccent_str(hit_artist))
+    });
+    if !artist_ok {
+        return false;
+    }
+
+    if !is_instrumental_title(target_title) && is_instrumental_title(hit_title) {
+        return false;
+    }
+    let norm_t = deaccent_str(&strip_version_suffixes(target_title)).to_ascii_lowercase();
+    let norm_hit = deaccent_str(&strip_version_suffixes(hit_title)).to_ascii_lowercase();
+    !norm_t.is_empty() && (norm_t == norm_hit || norm_hit.contains(&norm_t) || norm_t.contains(&norm_hit))
+}
+
+fn remove_excluded_subtrees(chunk: &str) -> String {
+    let mut out = chunk.to_string();
+    let marker = "data-exclude-from-selection=\"true\"";
+    while let Some(pos) = out.find(marker) {
+        let Some(div_start) = out[..pos].rfind("<div") else {
+            break;
+        };
+        let mut i = div_start;
+        let mut depth = 0usize;
+        let mut div_end = out.len();
+        while i < out.len() {
+            let next_open = out[i..].find("<div").map(|o| i + o);
+            let next_close = out[i..].find("</div").map(|c| i + c);
+            let Some(close_idx) = next_close else {
+                break;
+            };
+            if let Some(open_idx) = next_open
+                && open_idx < close_idx
+            {
+                depth += 1;
+                i = open_idx + 4;
+            } else {
+                depth = depth.saturating_sub(1);
+                i = close_idx + 5;
+                if depth == 0 {
+                    if let Some(gt) = out[close_idx..].find('>') {
+                        div_end = close_idx + gt + 1;
+                    }
+                    break;
+                }
+            }
+        }
+        out.replace_range(div_start..div_end, "");
+    }
+    out
+}
+
+fn extract_genius_lyrics_from_html(html: &str) -> Option<String> {
+    let marker = "data-lyrics-container=\"true\"";
+    let mut pos = 0usize;
+    let mut blocks = Vec::new();
+    while let Some(rel_pos) = html[pos..].find(marker) {
+        let found = pos + rel_pos;
+        let Some(div_start) = html[..found].rfind("<div") else {
+            pos = found + marker.len();
+            continue;
+        };
+        let mut i = div_start;
+        let mut depth = 0usize;
+        let mut div_end = html.len();
+        while i < html.len() {
+            let next_open = html[i..].find("<div").map(|o| i + o);
+            let next_close = html[i..].find("</div").map(|c| i + c);
+            let Some(close_idx) = next_close else {
+                break;
+            };
+            if let Some(open_idx) = next_open
+                && open_idx < close_idx
+            {
+                depth += 1;
+                i = open_idx + 4;
+            } else {
+                depth = depth.saturating_sub(1);
+                i = close_idx + 5;
+                if depth == 0 {
+                    if let Some(gt) = html[close_idx..].find('>') {
+                        div_end = close_idx + gt + 1;
+                    }
+                    break;
+                }
+            }
+        }
+        let cleaned_html = remove_excluded_subtrees(&html[div_start..div_end])
+            .replace("<br/>", "\n")
+            .replace("<br />", "\n")
+            .replace("<br>", "\n");
+        let text = strip_html_tags_and_entities(&cleaned_html);
+        let trimmed_lines: Vec<&str> = text.lines().map(|l| l.trim()).collect();
+        let block = trimmed_lines.join("\n").trim().to_string();
+        if !block.is_empty() {
+            blocks.push(block);
+        }
+        pos = div_end;
+    }
+    let joined = blocks.join("\n\n").trim().to_string();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn fetch_genius_lyrics(
+    artists: &[String],
+    title: &str,
+    variants: &[(String, String)],
+    access_token: Option<&str>,
+) -> Option<TrackLyrics> {
+    let mut song_url: Option<String> = None;
+
+    for (a, t) in variants {
+        let q = format!("{} {}", a, t);
+        let candidates: Vec<GeniusSongResult> = if let Some(tok) = access_token.filter(|s| !s.trim().is_empty()) {
+            let Ok(resp) = http_agent()
+                .get("https://api.genius.com/search")
+                .set("Authorization", &format!("Bearer {}", tok.trim()))
+                .set("User-Agent", USER_AGENT)
+                .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+                .query("q", &q)
+                .call()
+            else {
+                continue;
+            };
+            let Ok(parsed) = resp.into_json::<GeniusApiSearchResponse>() else {
+                continue;
+            };
+            parsed.response.hits.into_iter().filter_map(|h| h.result).collect()
+        } else {
+            let Ok(resp) = http_agent()
+                .get("https://genius.com/api/search/multi")
+                .set("User-Agent", BROWSER_USER_AGENT)
+                .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+                .query("q", &q)
+                .call()
+            else {
+                continue;
+            };
+            let Ok(parsed) = resp.into_json::<GeniusMultiSearchResponse>() else {
+                continue;
+            };
+            parsed
+                .response
+                .sections
+                .into_iter()
+                .filter(|s| s.section_type == "song" || s.section_type == "top_hit")
+                .flat_map(|s| s.hits)
+                .filter(|h| h.hit_type.as_deref().map_or(true, |ht| ht == "song"))
+                .filter_map(|h| h.result)
+                .collect()
+        };
+
+        for res in candidates {
+            let hit_artist = res
+                .artist_names
+                .as_deref()
+                .or_else(|| res.primary_artist.as_ref().map(|p| p.name.as_str()))
+                .unwrap_or("");
+            if !res.url.is_empty() && genius_artist_and_title_match(artists, title, hit_artist, &res.title) {
+                song_url = Some(res.url);
+                break;
+            }
+        }
+        if song_url.is_some() {
+            break;
+        }
+    }
+
+    let url = song_url?;
+    let html = http_agent()
+        .get(&url)
+        .set("User-Agent", BROWSER_USER_AGENT)
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    let plain_text = extract_genius_lyrics_from_html(&html)?;
 
     Some(TrackLyrics {
-        artist: artist.to_string(),
+        artist: artists.first().cloned().unwrap_or_default(),
         title: title.to_string(),
-        granularity,
+        granularity: SyncGranularity::Plain,
         is_instrumental: false,
-        lines,
-        plain_text: plain_accum.trim().to_string(),
-        source: "lrcmux".to_string(),
+        lines: Vec::new(),
+        plain_text,
+        source: "genius".to_string(),
         offset_ms: 0,
     })
 }
 
-// ============================================================================
-// Multi-Tier Cascade Orchestrator
-// ============================================================================
+/// Orchestrates the multi-tier lyrics cascade:
+/// Lrcmux (Word/Line/Plain) -> LRCLIB (Synced/Instrumental/Plain) ->
+/// YouTube manual captions/description -> Genius (Plain).
+pub fn fetch_best_lyrics(query: &LyricsQuery<'_>) -> Option<TrackLyrics> {
+    let variants = build_query_variants(query.artists, query.title);
+    if variants.is_empty() {
+        return None;
+    }
 
-/// Orchestrates the 4-tier lyrics search:
-/// Syllable -> Word-by-word -> Sentence/Line -> Plain lyrics.
-pub fn fetch_best_lyrics(
-    artist: &str,
-    title: &str,
-    album: Option<&str>,
-    duration: Option<f64>,
-    _apple_developer_token: Option<&str>,
-) -> Option<TrackLyrics> {
-    info!("Searching lyrics for '{} - {}'...", artist, title);
+    let (primary_a, primary_t) = &variants[0];
+    info!("Searching lyrics for '{} - {}'...", primary_a, primary_t);
 
-    // Tier 1 & 2: Check Lrcmux for word-level sync
-    if let Some(lyrics) = fetch_lrcmux(artist, title) {
-        if lyrics.granularity >= SyncGranularity::Word {
-            info!(
-                "Found word-level synced lyrics from {} for '{} - {}'",
-                lyrics.source, artist, title
-            );
-            return Some(lyrics);
+    let mut best: Option<TrackLyrics> = None;
+
+    // Tier 1a: Lrcmux across normalized variants (word-level short-circuits immediately)
+    for (artist, title) in &variants {
+        if let Some(lyrics) = fetch_lrcmux(artist, title) {
+            let rank = candidate_rank(&lyrics);
+            consider_candidate(&mut best, lyrics);
+            if rank >= 4 {
+                info!(
+                    "Found word-level synced lyrics from lrcmux for '{} - {}'",
+                    artist, title
+                );
+                return best;
+            }
         }
     }
 
-    // Tier 2 & 3: Check LRCLIB exact get
-    if let Some(lyrics) = fetch_lrclib_get(artist, title, album, duration) {
-        if lyrics.is_instrumental || lyrics.granularity >= SyncGranularity::Sentence {
-            info!(
-                "Found {:?} lyrics from LRCLIB for '{} - {}'",
-                lyrics.granularity, artist, title
-            );
-            return Some(lyrics);
+    // Tier 1b: LRCLIB get & search (retaining Plain instead of discarding it)
+    if best.as_ref().map_or(true, |b| candidate_rank(b) < 2) {
+        if let Some(lyrics) =
+            fetch_lrclib_get(primary_a, primary_t, query.album, query.duration_secs)
+        {
+            consider_candidate(&mut best, lyrics);
+        }
+        if best.as_ref().map_or(true, |b| candidate_rank(b) < 2) {
+            for (artist, title) in &variants {
+                if let Some(lyrics) = fetch_lrclib_search(artist, title) {
+                    consider_candidate(&mut best, lyrics);
+                    if best.as_ref().map_or(false, |b| candidate_rank(b) >= 2) {
+                        break;
+                    }
+                }
+            }
         }
     }
 
-    // Tier 2 & 3: Check LRCLIB search fallback
-    if let Some(lyrics) = fetch_lrclib_search(artist, title) {
-        if lyrics.is_instrumental || lyrics.granularity >= SyncGranularity::Sentence {
-            info!(
-                "Found {:?} lyrics from LRCLIB search for '{} - {}'",
-                lyrics.granularity, artist, title
-            );
-            return Some(lyrics);
-        }
+    // Tier 2: YouTube manual captions (synced) & description (plain) via yt-dlp
+    if best.as_ref().map_or(true, |b| candidate_rank(b) < 2)
+        && let (Some(video), Some(ytdlp)) = (query.video_url_or_id, query.ytdlp_path)
+        && let Some(lyrics) = fetch_youtube_captions_or_description(
+            primary_a,
+            primary_t,
+            video,
+            ytdlp,
+            best.is_none(),
+        )
+    {
+        consider_candidate(&mut best, lyrics);
     }
 
-    // Fallback: Check Lrcmux line-level if available
-    if let Some(lyrics) = fetch_lrcmux(artist, title) {
+    // Tier 3: Genius plain fallback when no lyrics were found in earlier tiers
+    if best.is_none()
+        && let Some(lyrics) = fetch_genius_lyrics(
+            query.artists,
+            query.title,
+            &variants,
+            query.genius_access_token,
+        )
+    {
+        consider_candidate(&mut best, lyrics);
+    }
+
+    if let Some(ref found) = best {
         info!(
-            "Found sentence-level lyrics from Lrcmux for '{} - {}'",
-            artist, title
+            "Found {:?} lyrics from {} for '{} - {}'",
+            found.granularity, found.source, primary_a, primary_t
         );
-        return Some(lyrics);
+    } else {
+        warn!("No lyrics found for '{} - {}'", primary_a, primary_t);
     }
 
-    warn!("No lyrics found for '{} - {}'", artist, title);
-    None
+    best
 }
 
 // ============================================================================
@@ -839,5 +1769,336 @@ mod tests {
         assert_eq!(loaded.lines[0].sub_units[1].text, "world");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_inspect_local_lyrics_state_all_variants() {
+        let root = std::env::temp_dir().join(format!("retro_test_local_state_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lyrics_dir = root.join("lyrics");
+        std::fs::create_dir_all(&lyrics_dir).unwrap();
+
+        let missing = root.join("Missing.mp3");
+        std::fs::write(&missing, b"").unwrap();
+        assert_eq!(inspect_local_lyrics_state(&missing), LocalLyricsState::Missing);
+
+        let plain = root.join("Plain.mp3");
+        std::fs::write(&plain, b"").unwrap();
+        std::fs::write(lyrics_dir.join("Plain.lrc"), "Line one\nLine two\n").unwrap();
+        assert_eq!(
+            inspect_local_lyrics_state(&plain),
+            LocalLyricsState::Granularity(SyncGranularity::Plain)
+        );
+
+        let sentence = root.join("Sentence.mp3");
+        std::fs::write(&sentence, b"").unwrap();
+        std::fs::write(lyrics_dir.join("Sentence.lrc"), "[00:05.00] Line one\n").unwrap();
+        assert_eq!(
+            inspect_local_lyrics_state(&sentence),
+            LocalLyricsState::Granularity(SyncGranularity::Sentence)
+        );
+
+        let word = root.join("Word.mp3");
+        std::fs::write(&word, b"").unwrap();
+        std::fs::write(
+            lyrics_dir.join("Word.lrc"),
+            "[00:05.00] <00:05.00>Line <00:05.50>one\n",
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_local_lyrics_state(&word),
+            LocalLyricsState::Granularity(SyncGranularity::Word)
+        );
+
+        let inst = root.join("Inst.mp3");
+        std::fs::write(&inst, b"").unwrap();
+        std::fs::write(lyrics_dir.join("Inst.lrc"), "[00:00.00] ♪ Instrumental ♪\n").unwrap();
+        assert_eq!(inspect_local_lyrics_state(&inst), LocalLyricsState::Instrumental);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_strict_upgrade_and_attempt_policy() {
+        assert!(should_attempt_upgrade(LocalLyricsState::Missing, true));
+        assert!(should_attempt_upgrade(LocalLyricsState::Missing, false));
+        assert!(should_attempt_upgrade(
+            LocalLyricsState::Granularity(SyncGranularity::Plain),
+            true
+        ));
+        assert!(!should_attempt_upgrade(
+            LocalLyricsState::Granularity(SyncGranularity::Plain),
+            false
+        ));
+        assert!(should_attempt_upgrade(
+            LocalLyricsState::Granularity(SyncGranularity::Sentence),
+            true
+        ));
+        assert!(!should_attempt_upgrade(
+            LocalLyricsState::Granularity(SyncGranularity::Word),
+            true
+        ));
+        assert!(!should_attempt_upgrade(LocalLyricsState::Instrumental, true));
+
+        let mk = |granularity, is_instrumental| TrackLyrics {
+            artist: "A".to_string(),
+            title: "T".to_string(),
+            granularity,
+            is_instrumental,
+            lines: Vec::new(),
+            plain_text: "txt".to_string(),
+            source: "test".to_string(),
+            offset_ms: 0,
+        };
+
+        let plain = mk(SyncGranularity::Plain, false);
+        let sentence = mk(SyncGranularity::Sentence, false);
+        let word = mk(SyncGranularity::Word, false);
+        let inst = mk(SyncGranularity::Sentence, true);
+
+        assert!(is_strict_upgrade(LocalLyricsState::Missing, &plain));
+        assert!(is_strict_upgrade(LocalLyricsState::Missing, &inst));
+        assert!(!is_strict_upgrade(
+            LocalLyricsState::Granularity(SyncGranularity::Plain),
+            &plain
+        ));
+        assert!(is_strict_upgrade(
+            LocalLyricsState::Granularity(SyncGranularity::Plain),
+            &sentence
+        ));
+        assert!(!is_strict_upgrade(
+            LocalLyricsState::Granularity(SyncGranularity::Sentence),
+            &plain
+        ));
+        assert!(!is_strict_upgrade(
+            LocalLyricsState::Granularity(SyncGranularity::Sentence),
+            &sentence
+        ));
+        assert!(!is_strict_upgrade(
+            LocalLyricsState::Granularity(SyncGranularity::Sentence),
+            &inst
+        ));
+        assert!(is_strict_upgrade(
+            LocalLyricsState::Granularity(SyncGranularity::Sentence),
+            &word
+        ));
+        assert!(!is_strict_upgrade(LocalLyricsState::Instrumental, &word));
+    }
+
+    #[test]
+    fn test_build_query_variants_deaccent_multi_artist_and_remix_stripping() {
+        let artists = vec!["Duumu".to_string(), "ÊMIA".to_string()];
+        let variants = build_query_variants(&artists, "Talk! (Acoustic Version)");
+        assert_eq!(
+            variants[0],
+            ("Duumu".to_string(), "Talk! (Acoustic Version)".to_string())
+        );
+        assert!(variants.contains(&(
+            "Duumu & ÊMIA".to_string(),
+            "Talk! (Acoustic Version)".to_string()
+        )));
+        assert!(variants.contains(&(
+            "Duumu & EMIA".to_string(),
+            "Talk! (Acoustic Version)".to_string()
+        )));
+        assert!(variants.contains(&("Duumu".to_string(), "Talk!".to_string())));
+
+        let solo = vec!["ÊMIA".to_string()];
+        let solo_variants = build_query_variants(&solo, "Gut Feeling");
+        assert!(solo_variants.contains(&("EMIA".to_string(), "Gut Feeling".to_string())));
+
+        let inst_artists = vec!["Lana Del Rey".to_string()];
+        let inst_variants = build_query_variants(&inst_artists, "Salvatore (instrumental)");
+        assert!(!inst_variants.iter().any(|(_, t)| t == "Salvatore"));
+    }
+
+    #[test]
+    fn test_lrcmux_plain_response_parsing() {
+        let json_plain = r#"{
+            "meta": { "level": "plain" },
+            "lines": [
+                { "text": "Line one" },
+                { "text": "Line two" }
+            ]
+        }"#;
+        let parsed: LrcmuxResponse = serde_json::from_str(json_plain).unwrap();
+        let lyrics = lrcmux_response_to_track_lyrics(parsed, "Artist", "Title").unwrap();
+        assert_eq!(lyrics.granularity, SyncGranularity::Plain);
+        assert_eq!(lyrics.plain_text, "Line one\nLine two");
+        assert!(lyrics.lines.is_empty());
+
+        let json_plain_field = r#"{ "plain": "Hello\nWorld" }"#;
+        let parsed2: LrcmuxResponse = serde_json::from_str(json_plain_field).unwrap();
+        let lyrics2 = lrcmux_response_to_track_lyrics(parsed2, "Artist", "Title").unwrap();
+        assert_eq!(lyrics2.granularity, SyncGranularity::Plain);
+        assert_eq!(lyrics2.plain_text, "Hello\nWorld");
+    }
+
+    #[test]
+    fn test_prefer_higher_lyrics_candidate_retains_plain_and_prefers_synced() {
+        let mk = |granularity, is_instrumental| TrackLyrics {
+            artist: "A".to_string(),
+            title: "T".to_string(),
+            granularity,
+            is_instrumental,
+            lines: Vec::new(),
+            plain_text: "txt".to_string(),
+            source: "test".to_string(),
+            offset_ms: 0,
+        };
+        let mut best: Option<TrackLyrics> = None;
+        consider_candidate(&mut best, mk(SyncGranularity::Plain, false));
+        assert_eq!(best.as_ref().unwrap().granularity, SyncGranularity::Plain);
+
+        consider_candidate(&mut best, mk(SyncGranularity::Sentence, false));
+        assert_eq!(best.as_ref().unwrap().granularity, SyncGranularity::Sentence);
+
+        consider_candidate(&mut best, mk(SyncGranularity::Plain, false));
+        assert_eq!(best.as_ref().unwrap().granularity, SyncGranularity::Sentence);
+
+        consider_candidate(&mut best, mk(SyncGranularity::Word, false));
+        assert_eq!(best.as_ref().unwrap().granularity, SyncGranularity::Word);
+    }
+
+    #[test]
+    fn test_select_subtitle_skips_live_chat_and_prefers_english_json3() {
+        use crate::streaming::ytdlp::YtdlpSubtitleFormat;
+        use std::collections::HashMap;
+
+        let mut only_chat = HashMap::new();
+        only_chat.insert(
+            "live_chat".to_string(),
+            vec![YtdlpSubtitleFormat {
+                ext: "json".to_string(),
+                url: "https://example.com/chat".to_string(),
+            }],
+        );
+        assert!(select_best_subtitle_track(&only_chat).is_none());
+
+        let mut subs = only_chat;
+        subs.insert(
+            "en".to_string(),
+            vec![
+                YtdlpSubtitleFormat {
+                    ext: "vtt".to_string(),
+                    url: "https://example.com/en.vtt".to_string(),
+                },
+                YtdlpSubtitleFormat {
+                    ext: "json3".to_string(),
+                    url: "https://example.com/en.json3".to_string(),
+                },
+            ],
+        );
+        let (lang, fmt) = select_best_subtitle_track(&subs).unwrap();
+        assert_eq!(lang, "en");
+        assert_eq!(fmt.ext, "json3");
+    }
+
+    #[test]
+    fn test_parse_youtube_json3_line_and_word_cues() {
+        let json3_line = r#"{
+            "events": [
+                { "tStartMs": 5440, "dDurationMs": 1700, "segs": [{ "utf8": "Somewhere" }] },
+                { "tStartMs": 8020, "dDurationMs": 3160, "segs": [{ "utf8": "Maybe under your bed\n" }] },
+                { "tStartMs": 9000, "dDurationMs": 100, "segs": [{ "utf8": "\n" }] }
+            ]
+        }"#;
+        let (lines, gran) = parse_youtube_json3(json3_line);
+        assert_eq!(gran, SyncGranularity::Sentence);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "Somewhere");
+        assert_eq!(lines[0].start_ms, 5440);
+        assert_eq!(lines[1].text, "Maybe under your bed");
+
+        let json3_words = r#"{
+            "events": [
+                {
+                    "tStartMs": 1000,
+                    "dDurationMs": 2000,
+                    "segs": [
+                        { "utf8": "Hello ", "tOffsetMs": 0 },
+                        { "utf8": "world", "tOffsetMs": 500 }
+                    ]
+                },
+                {
+                    "tStartMs": 4000,
+                    "dDurationMs": 1500,
+                    "segs": [
+                        { "utf8": "Next ", "tOffsetMs": 0 },
+                        { "utf8": "line", "tOffsetMs": 400 }
+                    ]
+                }
+            ]
+        }"#;
+        let (word_lines, word_gran) = parse_youtube_json3(json3_words);
+        assert_eq!(word_gran, SyncGranularity::Word);
+        assert_eq!(word_lines[0].sub_units.len(), 2);
+        assert_eq!(word_lines[0].sub_units[1].start_ms, 1500);
+    }
+
+    #[test]
+    fn test_parse_vtt_and_srt_strips_tags() {
+        let vtt = "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:05.440 --> 00:00:07.140\n<c>Somewhere</c>\n\n00:08.020 --> 00:11.180\n<i>Maybe under your bed</i>\n";
+        let lines = parse_vtt_or_srt(vtt);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].start_ms, 5440);
+        assert_eq!(lines[0].text, "Somewhere");
+        assert_eq!(lines[1].start_ms, 8020);
+        assert_eq!(lines[1].text, "Maybe under your bed");
+
+        let srt = "1\n00:00:12,150 --> 00:00:15,000\nFirst line\n\n2\n00:00:17,680 --> 00:00:20,500\nSecond line\n";
+        let srt_lines = parse_vtt_or_srt(srt);
+        assert_eq!(srt_lines.len(), 2);
+        assert_eq!(srt_lines[0].start_ms, 12150);
+        assert_eq!(srt_lines[1].text, "Second line");
+    }
+
+    #[test]
+    fn test_extract_lyrics_from_description_handles_bio_links_and_lyrics_marker() {
+        let desc = "Hi this is my new music video!\n\nFOLLOW ME FOR MORE:\nhttps://instagram.com/example\n\nSONG CREDITS\nWritten by: EMIA\n\nLYRICS:\nLine one of the song\nLine two of the song\n\nLine three of the song\nLine four of the song\n";
+        let extracted = extract_lyrics_from_description(desc).unwrap();
+        assert!(extracted.starts_with("Line one of the song"));
+        assert!(!extracted.contains("FOLLOW ME"));
+        assert!(!extracted.contains("https://"));
+
+        let promo_only =
+            "Stream now: https://example.com\n00:00 Intro\n01:30 Drop\nFollow us on IG";
+        assert!(extract_lyrics_from_description(promo_only).is_none());
+    }
+
+    #[test]
+    fn test_genius_matching_and_html_container_extraction() {
+        assert!(genius_artist_and_title_match(
+            &["ÊMIA".to_string()],
+            "Gut Feeling",
+            "ÊMIA (Anh Le)",
+            "Gut Feeling"
+        ));
+        assert!(!genius_artist_and_title_match(
+            &["ÊMIA".to_string()],
+            "Gut Feeling",
+            "Random Artist",
+            "Gut Feeling"
+        ));
+
+        let html = r#"
+        <html><body>
+        <div data-lyrics-container="true" class="Lyrics__Container">
+            <div data-exclude-from-selection="true" class="LyricsHeader">
+                <div><span>2 Contributors</span><h2>Gut Feeling Lyrics</h2></div>
+            </div>
+            [Verse 1]<br/>When is this plane gonna take off<br/>It&#x27;s getting hard to breathe
+        </div>
+        <div data-lyrics-container="true" class="Lyrics__Container"></div>
+        <div data-lyrics-container="true" class="Lyrics__Container">
+            [Outro]<br/><i>Picturing you</i> waiting &amp; hoping
+        </div>
+        </body></html>"#;
+
+        let extracted = extract_genius_lyrics_from_html(html).unwrap();
+        assert!(!extracted.contains("Contributors"));
+        assert!(!extracted.contains("Gut Feeling Lyrics"));
+        assert!(extracted.contains("It's getting hard to breathe"));
+        assert!(extracted.contains("Picturing you waiting & hoping"));
     }
 }

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -146,6 +146,82 @@ pub fn prune_cache(
     Ok(pruned)
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillStatus {
+    NotFound,
+    Plain,
+    Sentence,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BackfillCacheEntry {
+    pub last_checked_at: u64,
+    pub status: BackfillStatus,
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, Clone)]
+pub struct LyricsBackfillCache {
+    #[serde(default)]
+    pub entries: HashMap<String, BackfillCacheEntry>,
+}
+
+pub fn normalize_cache_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+}
+
+impl LyricsBackfillCache {
+    pub fn load(cache_path: &Path) -> Self {
+        if let Ok(data) = fs::read_to_string(cache_path) {
+            if let Ok(cache) = serde_json::from_str::<LyricsBackfillCache>(&data) {
+                return cache;
+            }
+            log::warn!("Corrupt lyrics backfill cache at {:?}; resetting", cache_path);
+        }
+        Self::default()
+    }
+
+    pub fn save(&self, cache_path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = cache_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(cache_path, json)?;
+        Ok(())
+    }
+
+    pub fn should_skip(&self, path_key: &str, cooldown_hours: u64, now_secs: u64) -> bool {
+        if cooldown_hours == 0 {
+            return false;
+        }
+        let Some(entry) = self.entries.get(path_key) else {
+            return false;
+        };
+        let cooldown_secs = cooldown_hours.saturating_mul(3600);
+        now_secs.saturating_sub(entry.last_checked_at) < cooldown_secs
+    }
+
+    pub fn record(&mut self, path_key: String, status: BackfillStatus, now_secs: u64) {
+        self.entries.insert(
+            path_key,
+            BackfillCacheEntry {
+                last_checked_at: now_secs,
+                status,
+            },
+        );
+    }
+
+    pub fn clear(&mut self, path_key: &str) {
+        self.entries.remove(path_key);
+    }
+
+    pub fn prune_missing(&mut self) {
+        self.entries.retain(|path_str, _| Path::new(path_str).exists());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +328,58 @@ mod tests {
         assert!(pruned.is_empty());
         assert!(rec_dir.join("song_1.mp3").exists());
         assert!(rec_dir.join("song_5.mp3").exists());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_lyrics_backfill_cache_cooldown_and_clear() {
+        let mut cache = LyricsBackfillCache::default();
+        let key = "C:/Music/Test - Song.mp3".to_string();
+
+        assert!(!cache.should_skip(&key, 24, 1_000_000));
+
+        cache.record(key.clone(), BackfillStatus::NotFound, 1_000_000);
+        assert!(cache.should_skip(&key, 24, 1_000_000 + 3600));
+        assert!(!cache.should_skip(&key, 24, 1_000_000 + 24 * 3600));
+        assert!(!cache.should_skip(&key, 0, 1_000_001));
+
+        cache.record(key.clone(), BackfillStatus::Sentence, 1_100_000);
+        assert_eq!(cache.entries.get(&key).unwrap().status, BackfillStatus::Sentence);
+
+        cache.clear(&key);
+        assert!(!cache.should_skip(&key, 24, 1_100_001));
+    }
+
+    #[test]
+    fn test_lyrics_backfill_cache_prune_missing_and_corrupt_recovery() {
+        let temp_root =
+            std::env::temp_dir().join(format!("retro_test_backfill_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let cache_path = temp_root.join("lyrics_backfill_cache.json");
+        fs::write(&cache_path, b"{not valid json").unwrap();
+        let recovered = LyricsBackfillCache::load(&cache_path);
+        assert!(recovered.entries.is_empty());
+
+        let existing = temp_root.join("exists.mp3");
+        let missing = temp_root.join("deleted.mp3");
+        fs::write(&existing, b"audio").unwrap();
+
+        let mut cache = LyricsBackfillCache::default();
+        let k_existing = normalize_cache_key(&existing);
+        let k_missing = normalize_cache_key(&missing);
+        cache.record(k_existing.clone(), BackfillStatus::Plain, 500);
+        cache.record(k_missing.clone(), BackfillStatus::NotFound, 500);
+        cache.prune_missing();
+        assert!(cache.entries.contains_key(&k_existing));
+        assert!(!cache.entries.contains_key(&k_missing));
+
+        cache.save(&cache_path).unwrap();
+        let reloaded = LyricsBackfillCache::load(&cache_path);
+        assert_eq!(reloaded.entries.len(), 1);
+        assert_eq!(reloaded.entries.get(&k_existing).unwrap().status, BackfillStatus::Plain);
 
         let _ = fs::remove_dir_all(&temp_root);
     }

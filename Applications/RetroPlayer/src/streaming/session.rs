@@ -1,6 +1,10 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc::{Receiver, Sender, channel},
+};
 
 use rand::seq::SliceRandom;
 
@@ -68,6 +72,22 @@ pub enum StreamingEvent {
         origin: DownloadOrigin,
     },
     DownloadFailed(String, String),
+    LyricsBackfillStarted {
+        generation: u64,
+        total: usize,
+    },
+    LyricsBackfillUpdated {
+        generation: u64,
+        path: PathBuf,
+        granularity: super::lyrics::SyncGranularity,
+    },
+    LyricsBackfillFinished {
+        generation: u64,
+        checked: usize,
+        updated: usize,
+        skipped: usize,
+        failed: usize,
+    },
 }
 
 /// Owns the channel and in-memory state for the streaming feature. Lives in the
@@ -83,6 +103,7 @@ pub struct StreamingSession {
     pub display_mode: StreamingDisplayMode,
     pub ui_refresh_pending: bool,
     pub refresh_generation: u64,
+    backfill_generation: Arc<AtomicU64>,
     pub ui_batch_size: usize,
     pub last_manual_anchor: Option<String>,
     tx: Sender<StreamingEvent>,
@@ -106,11 +127,16 @@ impl StreamingSession {
             display_mode: StreamingDisplayMode::Recommendations,
             ui_refresh_pending: false,
             refresh_generation: 0,
+            backfill_generation: Arc::new(AtomicU64::new(0)),
             ui_batch_size: ui_batch_size.max(1),
             last_manual_anchor: None,
             tx,
             rx,
         }
+    }
+
+    pub fn backfill_generation(&self) -> u64 {
+        self.backfill_generation.load(Ordering::SeqCst)
     }
 
     pub fn send_event(&self, event: StreamingEvent) {
@@ -120,6 +146,7 @@ impl StreamingSession {
     /// Invalidates any in-flight recommendation refreshes and clears all per-playlist pools.
     pub fn invalidate_and_clear_for_playlist_switch(&mut self) {
         self.refresh_generation += 1;
+        self.backfill_generation.fetch_add(1, Ordering::SeqCst);
         self.refreshing = false;
         self.ui_refresh_pending = false;
         self.display_mode = StreamingDisplayMode::Recommendations;
@@ -347,15 +374,19 @@ impl StreamingSession {
 
                 // Fetch lyrics if enabled
                 let mut lyrics_str: Option<String> = None;
+                let duration_secs = ytdlp::read_track_metadata(&output_path).duration_secs;
                 if lyrics_config.enabled {
-                    let artist_param = final_artists.first().map(|s| s.as_str()).unwrap_or("");
-                    if let Some(track_lyrics) = crate::streaming::lyrics::fetch_best_lyrics(
-                        artist_param,
-                        &final_title,
-                        album.as_deref(),
-                        None,
-                        lyrics_config.apple_developer_token.as_deref(),
-                    ) {
+                    let query = super::lyrics::LyricsQuery {
+                        artists: &final_artists,
+                        title: &final_title,
+                        album: album.as_deref(),
+                        duration_secs,
+                        video_url_or_id: Some(&url),
+                        ytdlp_path: Some(&ytdlp_path),
+                        apple_developer_token: lyrics_config.apple_developer_token.as_deref(),
+                        genius_access_token: lyrics_config.genius_access_token.as_deref(),
+                    };
+                    if let Some(track_lyrics) = super::lyrics::fetch_best_lyrics(&query) {
                         let content = if lyrics_config.prefer_synced {
                             track_lyrics.to_elrc_string()
                         } else {
@@ -391,6 +422,171 @@ impl StreamingSession {
                 Err(e) => StreamingEvent::DownloadFailed(in_flight_key, e.to_string()),
             };
             let _ = tx.send(event);
+        });
+    }
+
+    /// Spawns a sequential background worker that checks existing audio files for missing
+    /// or lower-granularity lyrics and upgrades them toward word-synced lyrics.
+    pub fn start_lyrics_backfill(
+        &self,
+        targets: Vec<PathBuf>,
+        ytdlp_path: String,
+        lyrics_config: crate::configuration::LyricsConfig,
+        cache_path: PathBuf,
+    ) {
+        if !lyrics_config.enabled || targets.is_empty() {
+            return;
+        }
+        let filtered: Vec<PathBuf> = targets
+            .into_iter()
+            .filter(|p| {
+                let stem = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                !self.in_flight.contains(&stem)
+            })
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+
+        let backfill_gen = self.backfill_generation();
+        let gen_arc = Arc::clone(&self.backfill_generation);
+        let tx = self.tx.clone();
+
+        std::thread::spawn(move || {
+            let _ = tx.send(StreamingEvent::LyricsBackfillStarted {
+                generation: backfill_gen,
+                total: filtered.len(),
+            });
+
+            let mut cache = super::cache::LyricsBackfillCache::load(&cache_path);
+            cache.prune_missing();
+            let mut checked = 0usize;
+            let mut updated = 0usize;
+            let mut skipped = 0usize;
+            let mut failed = 0usize;
+
+            for path in filtered {
+                if gen_arc.load(Ordering::SeqCst) != backfill_gen {
+                    return;
+                }
+
+                let local_state = super::lyrics::inspect_local_lyrics_state(&path);
+                let key = super::cache::normalize_cache_key(&path);
+
+                if !super::lyrics::should_attempt_upgrade(local_state, lyrics_config.prefer_synced) {
+                    cache.clear(&key);
+                    skipped += 1;
+                    continue;
+                }
+
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if cache.should_skip(&key, lyrics_config.backfill_cooldown_hours, now_secs) {
+                    skipped += 1;
+                    continue;
+                }
+
+                let meta = ytdlp::read_track_metadata(&path);
+                if meta.title.is_empty() {
+                    if let Some(status) = super::lyrics::state_to_backfill_status(local_state) {
+                        cache.record(key, status, now_secs);
+                    }
+                    skipped += 1;
+                    continue;
+                }
+
+                checked += 1;
+                let query = super::lyrics::LyricsQuery {
+                    artists: &meta.artists,
+                    title: &meta.title,
+                    album: meta.album.as_deref(),
+                    duration_secs: meta.duration_secs,
+                    video_url_or_id: meta.video_url.as_deref(),
+                    ytdlp_path: Some(&ytdlp_path),
+                    apple_developer_token: lyrics_config.apple_developer_token.as_deref(),
+                    genius_access_token: lyrics_config.genius_access_token.as_deref(),
+                };
+                let fetched = super::lyrics::fetch_best_lyrics(&query);
+
+                if gen_arc.load(Ordering::SeqCst) != backfill_gen {
+                    return;
+                }
+
+                if let Some(lyrics) =
+                    fetched.filter(|l| super::lyrics::is_strict_upgrade(local_state, l))
+                {
+                    let content = if lyrics_config.prefer_synced {
+                        lyrics.to_elrc_string()
+                    } else {
+                        lyrics.plain_text.clone()
+                    };
+                    let mut wrote_any = false;
+                    let mut write_failed = false;
+
+                    if lyrics_config.save_lrc_file {
+                        match ytdlp::save_lrc_file(&path, &content) {
+                            Ok(()) => wrote_any = true,
+                            Err(e) => {
+                                log::warn!("Backfill failed saving .lrc for {:?}: {}", path, e);
+                                write_failed = true;
+                            }
+                        }
+                    }
+                    if lyrics_config.embed_in_audio {
+                        match ytdlp::embed_lyrics_only(&path, &content) {
+                            Ok(()) => wrote_any = true,
+                            Err(e) => {
+                                log::warn!("Backfill failed embedding lyrics for {:?}: {}", path, e);
+                                write_failed = true;
+                            }
+                        }
+                    }
+
+                    if wrote_any {
+                        let new_state = super::lyrics::inspect_local_lyrics_state(&path);
+                        if !super::lyrics::should_attempt_upgrade(
+                            new_state,
+                            lyrics_config.prefer_synced,
+                        ) {
+                            cache.clear(&key);
+                        } else if let Some(status) =
+                            super::lyrics::state_to_backfill_status(new_state)
+                        {
+                            cache.record(key, status, now_secs);
+                        }
+                        let _ = tx.send(StreamingEvent::LyricsBackfillUpdated {
+                            generation: backfill_gen,
+                            path: path.clone(),
+                            granularity: lyrics.granularity,
+                        });
+                        updated += 1;
+                    } else if write_failed {
+                        if let Some(status) = super::lyrics::state_to_backfill_status(local_state) {
+                            cache.record(key, status, now_secs);
+                        }
+                        failed += 1;
+                    }
+                } else if let Some(status) = super::lyrics::state_to_backfill_status(local_state) {
+                    cache.record(key, status, now_secs);
+                }
+
+                let _ = cache.save(&cache_path);
+                std::thread::sleep(std::time::Duration::from_millis(350));
+            }
+
+            let _ = cache.save(&cache_path);
+            let _ = tx.send(StreamingEvent::LyricsBackfillFinished {
+                generation: backfill_gen,
+                checked,
+                updated,
+                skipped,
+                failed,
+            });
         });
     }
 
@@ -503,6 +699,41 @@ impl StreamingSession {
                 }
                 StreamingEvent::DownloadStarted(key) => {
                     events.push(StreamingEvent::DownloadStarted(key));
+                }
+                StreamingEvent::LyricsBackfillStarted { generation, total } => {
+                    if generation == self.backfill_generation() {
+                        events.push(StreamingEvent::LyricsBackfillStarted { generation, total });
+                    }
+                }
+                StreamingEvent::LyricsBackfillUpdated {
+                    generation,
+                    path,
+                    granularity,
+                } => {
+                    if generation == self.backfill_generation() {
+                        events.push(StreamingEvent::LyricsBackfillUpdated {
+                            generation,
+                            path,
+                            granularity,
+                        });
+                    }
+                }
+                StreamingEvent::LyricsBackfillFinished {
+                    generation,
+                    checked,
+                    updated,
+                    skipped,
+                    failed,
+                } => {
+                    if generation == self.backfill_generation() {
+                        events.push(StreamingEvent::LyricsBackfillFinished {
+                            generation,
+                            checked,
+                            updated,
+                            skipped,
+                            failed,
+                        });
+                    }
                 }
             }
         }
@@ -798,6 +1029,93 @@ mod tests {
         assert!(events.is_empty());
         assert!(session.recommendations.is_empty());
         assert!(session.global_pool.is_empty());
+    }
+
+    #[test]
+    fn test_playlist_switch_cancels_backfill_generation() {
+        let mut session = StreamingSession::new();
+        let g0 = session.backfill_generation();
+        session.invalidate_and_clear_for_playlist_switch();
+        let g1 = session.backfill_generation();
+        assert!(g1 > g0);
+
+        // Stale backfill event from previous playlist must be dropped by poll()
+        session.send_event(StreamingEvent::LyricsBackfillUpdated {
+            generation: g0,
+            path: PathBuf::from("C:/Music/old.mp3"),
+            granularity: crate::streaming::lyrics::SyncGranularity::Word,
+        });
+        assert!(session.poll().is_empty());
+    }
+
+    #[test]
+    fn test_backfill_worker_respects_terminal_and_cooldown_without_network() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "retro_test_backfill_worker_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let lyrics_dir = temp_root.join("lyrics");
+        std::fs::create_dir_all(&lyrics_dir).unwrap();
+
+        let word_song = temp_root.join("Word Track.mp3");
+        let cooled_song = temp_root.join("Cooled Track.mp3");
+        std::fs::write(&word_song, b"audio").unwrap();
+        std::fs::write(&cooled_song, b"audio").unwrap();
+        std::fs::write(
+            lyrics_dir.join("Word Track.lrc"),
+            "[00:01.00] <00:01.00>Already <00:01.50>synced\n",
+        )
+        .unwrap();
+
+        let cache_path = temp_root.join("lyrics_backfill_cache.json");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut cache = crate::streaming::cache::LyricsBackfillCache::default();
+        cache.record(
+            crate::streaming::cache::normalize_cache_key(&cooled_song),
+            crate::streaming::cache::BackfillStatus::NotFound,
+            now,
+        );
+        cache.save(&cache_path).unwrap();
+
+        let mut session = StreamingSession::new();
+        let mut cfg = crate::configuration::LyricsConfig::default();
+        cfg.backfill_missing = true;
+        cfg.backfill_cooldown_hours = 24;
+
+        session.start_lyrics_backfill(
+            vec![word_song, cooled_song],
+            "yt-dlp".to_string(),
+            cfg,
+            cache_path,
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut finished = None;
+        while std::time::Instant::now() < deadline {
+            for ev in session.poll() {
+                if let StreamingEvent::LyricsBackfillFinished {
+                    checked,
+                    updated,
+                    skipped,
+                    failed,
+                    ..
+                } = ev
+                {
+                    finished = Some((checked, updated, skipped, failed));
+                }
+            }
+            if finished.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert_eq!(finished, Some((0, 0, 2, 0)));
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
 
