@@ -44,9 +44,9 @@ impl ModelArtifact {
             },
             Self::VocalsMdxNet => PinnedModelSpec {
                 subdir: "vocals-mdxnet",
-                onnx_filename: "UVR_MDXNET_KARA_2.onnx",
-                onnx_url: "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR_MDXNET_KARA_2.onnx",
-                onnx_sha256: "bf32e15105a09c0f7dddd2b67346146334d6f3ecb399ed7638eba2ab07cbf5f4",
+                onnx_filename: "UVR_MDXNET_3_9662.onnx",
+                onnx_url: "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR_MDXNET_3_9662.onnx",
+                onnx_sha256: "e02220e80d8253f4c2209f8924298b2b686bbdf2868b788ff5500fb9bd94aadc",
                 vocab_url: None,
             },
         }
@@ -104,7 +104,52 @@ pub fn verify_sha256_hex(path: &Path, expected_hex: &str) -> Result<bool, AlignE
     Ok(actual.eq_ignore_ascii_case(expected_hex))
 }
 
+pub fn is_model_cached(models_dir: &Path, artifact: ModelArtifact) -> bool {
+    let spec = artifact.spec();
+    let model_dir = models_dir.join(spec.subdir);
+    let onnx_ok = model_dir.join(spec.onnx_filename).is_file();
+    let vocab_ok = spec
+        .vocab_url
+        .map(|_| model_dir.join("vocab.json").is_file())
+        .unwrap_or(true);
+    onnx_ok && vocab_ok
+}
+
+fn download_with_retries<F>(
+    max_attempts: usize,
+    base_backoff: Duration,
+    mut op: F,
+) -> Result<(), AlignError>
+where
+    F: FnMut() -> Result<(), AlignError>,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < attempts {
+                    std::thread::sleep(base_backoff.saturating_mul((attempt + 1) as u32));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| AlignError::ModelUnavailable("download failed".into())))
+}
+
 fn download_verified_file(
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<(), AlignError> {
+    download_with_retries(3, Duration::from_millis(500), || {
+        download_verified_file_once(url, dest, expected_sha256)
+    })
+}
+
+fn download_verified_file_once(
     url: &str,
     dest: &Path,
     expected_sha256: Option<&str>,
@@ -240,5 +285,40 @@ mod tests {
         assert!(matches!(err2, AlignError::ModelUnavailable(_)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_vocals_spec_uses_uvr_3_9662_and_cache_probe_and_retries() {
+        let spec = ModelArtifact::VocalsMdxNet.spec();
+        assert_eq!(spec.onnx_filename, "UVR_MDXNET_3_9662.onnx");
+        assert!(spec.onnx_url.contains("UVR_MDXNET_3_9662.onnx"));
+        assert_eq!(
+            spec.onnx_sha256,
+            "e02220e80d8253f4c2209f8924298b2b686bbdf2868b788ff5500fb9bd94aadc"
+        );
+
+        let dir = std::env::temp_dir().join(format!("retro_cache_probe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!is_model_cached(&dir, ModelArtifact::AcousticEnInt8));
+
+        let en_dir = dir.join("acoustic-en-int8");
+        std::fs::create_dir_all(&en_dir).unwrap();
+        std::fs::write(en_dir.join("model_quantized.onnx"), b"stub").unwrap();
+        std::fs::write(en_dir.join("vocab.json"), b"{}").unwrap();
+        assert!(is_model_cached(&dir, ModelArtifact::AcousticEnInt8));
+        assert!(!is_model_cached(&dir, ModelArtifact::AcousticMmsInt8));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut attempts = 0usize;
+        let res = download_with_retries(3, Duration::from_millis(1), || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(AlignError::ModelUnavailable("transient reset".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(res.is_ok());
+        assert_eq!(attempts, 3);
     }
 }

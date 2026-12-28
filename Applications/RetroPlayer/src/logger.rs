@@ -36,9 +36,11 @@ pub enum EntryId {
     LyricsBackfill,
 }
 
+const LOGGER_FILTER_SPEC: &str = "info, discord_presence=off";
+
 pub static LOGGER: LazyLock<Arc<Mutex<Log<EntryId>>>> = LazyLock::new(|| {
     let log_directory = PROJECT_DIRECTORY.data_dir().join("log_files");
-    Logger::try_with_str("info")
+    Logger::try_with_str(LOGGER_FILTER_SPEC)
         .unwrap()
         .log_to_file(FileSpec::default().directory(log_directory))
         .format_for_files(log_format)
@@ -118,5 +120,16 @@ impl Entry {
         self.status = EntryStatus::Failed;
         self.description = description;
         self.timestamp = Local::now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_logger_filter_suppresses_discord_presence_crate_spam() {
+        assert!(LOGGER_FILTER_SPEC.contains("info"));
+        assert!(LOGGER_FILTER_SPEC.contains("discord_presence=off"));
     }
 }

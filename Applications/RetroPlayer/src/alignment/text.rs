@@ -63,13 +63,14 @@ pub fn split_words_preserving(line: &str) -> Vec<String> {
     line.split_whitespace().map(|s| s.to_string()).collect()
 }
 
-pub fn route_model_kind(lines: &[InputLine], tier: ModelTier) -> ModelKind {
+pub fn route_model_kind(_lines: &[InputLine], tier: ModelTier) -> ModelKind {
     match tier {
-        ModelTier::English => return ModelKind::EnWav2Vec2,
-        ModelTier::Multilingual => return ModelKind::MmsMultilingual,
-        ModelTier::Auto => {}
+        ModelTier::English => ModelKind::EnWav2Vec2,
+        ModelTier::Multilingual | ModelTier::Auto => ModelKind::MmsMultilingual,
     }
+}
 
+pub fn is_ascii_latin_lyrics(lines: &[InputLine]) -> bool {
     let mut non_ascii_alpha = 0usize;
     let mut non_latin = 0usize;
     for line in lines {
@@ -82,12 +83,7 @@ pub fn route_model_kind(lines: &[InputLine], tier: ModelTier) -> ModelKind {
             }
         }
     }
-
-    if non_latin > 0 || non_ascii_alpha >= 2 {
-        ModelKind::MmsMultilingual
-    } else {
-        ModelKind::EnWav2Vec2
-    }
+    non_latin == 0 && non_ascii_alpha < 2
 }
 
 fn is_latin_extended_char(ch: char) -> bool {
@@ -112,8 +108,81 @@ pub struct TrackTokenPlan {
     pub token_word_idx: Vec<Option<usize>>,
 }
 
+fn spell_under_100(n: u32) -> String {
+    const ONES: [&str; 20] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+        "eighteen", "nineteen",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    if n < 20 {
+        ONES[n as usize].to_string()
+    } else {
+        let t = TENS[(n / 10) as usize];
+        let u = n % 10;
+        if u == 0 {
+            t.to_string()
+        } else {
+            format!("{}{}", t, ONES[u as usize])
+        }
+    }
+}
+
+fn verbalize_ascii_number(token: &str) -> Option<String> {
+    let digits: String = token.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if digits.is_empty() || digits.len() > 4 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = digits.parse().ok()?;
+    if n < 100 {
+        return Some(spell_under_100(n));
+    }
+    if n < 1000 {
+        let h = n / 100;
+        let rem = n % 100;
+        let mut s = format!("{}hundred", spell_under_100(h));
+        if rem > 0 {
+            s.push_str(&spell_under_100(rem));
+        }
+        return Some(s);
+    }
+    if (1100..=2099).contains(&n) && n != 2000 {
+        let hi = n / 100;
+        let lo = n % 100;
+        let mut s = spell_under_100(hi);
+        if lo == 0 {
+            s.push_str("hundred");
+        } else if lo < 10 {
+            s.push_str("oh");
+            s.push_str(&spell_under_100(lo));
+        } else {
+            s.push_str(&spell_under_100(lo));
+        }
+        return Some(s);
+    }
+    let th = n / 1000;
+    let rem = n % 1000;
+    let mut s = format!("{}thousand", spell_under_100(th));
+    if rem >= 100 {
+        s.push_str(&spell_under_100(rem / 100));
+        s.push_str("hundred");
+        if rem % 100 > 0 {
+            s.push_str(&spell_under_100(rem % 100));
+        }
+    } else if rem > 0 {
+        s.push_str(&spell_under_100(rem));
+    }
+    Some(s)
+}
+
 fn normalize_word(word: &str) -> String {
-    any_ascii(word)
+    let ascii = any_ascii(word);
+    if let Some(spelled) = verbalize_ascii_number(&ascii) {
+        return spelled;
+    }
+    ascii
         .chars()
         .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
         .map(|c| c.to_ascii_lowercase())
@@ -243,10 +312,24 @@ mod tests {
             end_ms: None,
             words: vec!["こんにちは".into(), "world".into()],
         }];
-        assert_eq!(route_model_kind(&en, ModelTier::Auto), ModelKind::EnWav2Vec2);
+        assert_eq!(route_model_kind(&en, ModelTier::Auto), ModelKind::MmsMultilingual);
         assert_eq!(route_model_kind(&jp, ModelTier::Auto), ModelKind::MmsMultilingual);
         assert_eq!(route_model_kind(&jp, ModelTier::English), ModelKind::EnWav2Vec2);
+        assert_eq!(route_model_kind(&en, ModelTier::English), ModelKind::EnWav2Vec2);
         assert_eq!(route_model_kind(&en, ModelTier::Multilingual), ModelKind::MmsMultilingual);
+        assert!(is_ascii_latin_lyrics(&en));
+        assert!(!is_ascii_latin_lyrics(&jp));
+    }
+
+    #[test]
+    fn test_numeric_word_verbalization() {
+        let mms = VocabSpec::from_json_str(MMS_VOCAB).unwrap();
+        let w2v2 = VocabSpec::from_json_str(W2V2_VOCAB).unwrap();
+        let words = vec!["half".into(), "past".into(), "9".into(), "in".into(), "2010".into()];
+        let plan_mms = build_line_token_plan(0, &words, &mms, ModelKind::MmsMultilingual);
+        assert_eq!(plan_mms.word_has_tokens, vec![true, true, true, true, true]);
+        let plan_en = build_line_token_plan(0, &["42!".into(), "♪".into()], &w2v2, ModelKind::EnWav2Vec2);
+        assert_eq!(plan_en.word_has_tokens, vec![true, false]);
     }
 
     #[test]

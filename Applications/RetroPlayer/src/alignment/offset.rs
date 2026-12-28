@@ -13,8 +13,9 @@ const MIN_SEARCH_SHIFT_MS: i64 = -30_000;
 const MAX_SEARCH_SHIFT_MS: i64 = 45_000;
 const COARSE_STEP_MS: i64 = 100;
 const FINE_STEP_MS: i64 = 20;
-const MIN_MARGIN_GAIN: f32 = 0.25;
-const ANCHOR_CONSISTENCY_GAP: f32 = 0.08;
+const MIN_ABS_ANCHOR_SCORE: f32 = 0.45;
+const MIN_MARGIN_GAIN: f32 = 0.35;
+const ANCHOR_CONSISTENCY_GAP: f32 = 0.35;
 
 fn pick_anchor_indices(lines: &[InputLine]) -> (Vec<usize>, Vec<usize>) {
     let valid: Vec<usize> = lines
@@ -48,9 +49,11 @@ fn score_anchor_group(
         return None;
     }
     let max_frame = log_probs.len() as i64;
-    let pad_frames = (400 / ACOUSTIC_FRAME_MS) as i64;
-    let mut sum_norm = 0.0_f32;
-    let mut used = 0usize;
+    let pad_frames = (500 / ACOUSTIC_FRAME_MS) as i64;
+    let blank_id = vocab.blank_id();
+    let unif_lp = (1.0 / vocab.vocab_size().max(1) as f32).ln();
+    let mut sum_margin = 0.0_f32;
+    let mut eligible = 0usize;
 
     for &idx in indices {
         let line = &lines[idx];
@@ -65,6 +68,7 @@ fn score_anchor_group(
         }
         let st_ms = line.start_ms?;
         let en_ms = line.end_ms.unwrap_or(st_ms + 3_000).max(st_ms + 400);
+        eligible += 1;
         let sf = ((st_ms as i64 + shift_ms) / ACOUSTIC_FRAME_MS as i64) - pad_frames;
         let ef = ((en_ms as i64 + shift_ms) / ACOUSTIC_FRAME_MS as i64) + pad_frames;
         if ef <= 0 || sf >= max_frame {
@@ -72,18 +76,46 @@ fn score_anchor_group(
         }
         let sf_u = sf.max(0) as usize;
         let ef_u = ef.min(max_frame) as usize;
-        if let Some((_, score)) =
-            ctc_viterbi_align(&log_probs[sf_u..ef_u], &plan.vocab_ids, vocab.blank_id())
-        {
-            sum_norm += score / ((ef_u - sf_u).max(1) as f32);
-            used += 1;
+        let win = &log_probs[sf_u..ef_u];
+        if let Some((path, _)) = ctc_viterbi_align(win, &plan.vocab_ids, blank_id) {
+            let mut tok_max_lp = vec![f32::NEG_INFINITY; plan.vocab_ids.len()];
+            let mut first_frame: Option<usize> = None;
+            for (t, &s) in path.iter().enumerate() {
+                if s % 2 == 1 {
+                    if first_frame.is_none() {
+                        first_frame = Some(t);
+                    }
+                    let k = s / 2;
+                    let lp = win[t][plan.vocab_ids[k]];
+                    if lp > tok_max_lp[k] {
+                        tok_max_lp[k] = lp;
+                    }
+                }
+            }
+            let mut tok_sum = 0.0_f32;
+            let mut tok_cnt = 0usize;
+            for (k, &lp) in tok_max_lp.iter().enumerate() {
+                if plan.token_word_idx[k].is_some() && lp.is_finite() {
+                    tok_sum += lp - unif_lp;
+                    tok_cnt += 1;
+                }
+            }
+            if tok_cnt > 0 {
+                let onset_bonus = first_frame.map_or(0.0, |ft| {
+                    let first_ms = (sf_u + ft) as i64 * ACOUSTIC_FRAME_MS as i64;
+                    let target_ms = (st_ms as i64 + shift_ms).max(0);
+                    let err = (first_ms - target_ms).abs() as f32;
+                    0.05 * (1.0 - (err / 2_000.0).min(1.0))
+                });
+                sum_margin += (tok_sum / tok_cnt as f32) + onset_bonus;
+            }
         }
     }
 
-    if used == 0 {
+    if eligible == 0 {
         None
     } else {
-        Some(sum_norm / used as f32)
+        Some(sum_margin / eligible as f32)
     }
 }
 
@@ -133,10 +165,9 @@ pub fn solve_global_offset(
     let base_e = baseline_early.unwrap_or(f32::NEG_INFINITY);
 
     if !mid_idx.is_empty() {
-        if let (Some((coarse_j, _)), Some((coarse_e, max_e_coarse)), Some((coarse_m, max_m_coarse))) =
+        if let (Some((coarse_j, _)), Some((_, max_e_coarse)), Some((_, max_m_coarse))) =
             (best_joint, best_early, best_mid)
         {
-            let _ = (coarse_e, coarse_m);
             let mut fine_best = (coarse_j, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
             for shift in
                 ((coarse_j - COARSE_STEP_MS)..=(coarse_j + COARSE_STEP_MS)).step_by(FINE_STEP_MS as usize)
@@ -162,6 +193,9 @@ pub fn solve_global_offset(
             let early_peaked = base_e.is_finite() && (max_e_coarse - base_e) >= MIN_MARGIN_GAIN;
             let mid_peaked = base_m.is_finite() && (max_m_coarse - base_m) >= MIN_MARGIN_GAIN;
 
+            if fine_best.1 < MIN_ABS_ANCHOR_SCORE {
+                return Ok(None);
+            }
             if (early_peaked && (max_e_coarse - fine_best.2) > ANCHOR_CONSISTENCY_GAP)
                 || (mid_peaked && (max_m_coarse - fine_best.3) > ANCHOR_CONSISTENCY_GAP)
             {
@@ -202,6 +236,10 @@ pub fn solve_global_offset(
                 fine_early = (shift, se);
             }
         }
+    }
+
+    if fine_early.1 < MIN_ABS_ANCHOR_SCORE {
+        return Ok(None);
     }
 
     if fine_early.1 - base_e < MIN_MARGIN_GAIN {
@@ -304,5 +342,69 @@ mod tests {
             solve_global_offset(&mat3, &lines, &vocab, ModelKind::MmsMultilingual, &|| false)
                 .unwrap();
         assert!(est3.is_none(), "expected None on divergent solo, got {:?}", est3);
+    }
+
+    #[test]
+    fn test_offset_solver_handles_realistic_sparse_emissions_and_rejects_noise() {
+        let vocab = VocabSpec::from_json_str(TEST_VOCAB).unwrap();
+        let phrases = [
+            ("hello word", &['h', 'e', 'l', 'l', 'o', 'w', 'o', 'r', 'd'][..]),
+            ("mild hero", &['m', 'i', 'l', 'd', 'h', 'e', 'r', 'o'][..]),
+        ];
+        let lines: Vec<InputLine> = (0..8)
+            .map(|i| {
+                let text = phrases[i % phrases.len()].0;
+                let words = text.split_whitespace().map(str::to_string).collect();
+                InputLine {
+                    text: text.into(),
+                    start_ms: Some(15_000 + i as u64 * 12_000),
+                    end_ms: Some(17_000 + i as u64 * 12_000),
+                    words,
+                }
+            })
+            .collect();
+
+        let mut mat = base_matrix(6500, &vocab, 0.90);
+        for (i, l) in lines.iter().enumerate() {
+            let mut cur = ((l.start_ms.unwrap() - 8_400) / 20) as usize;
+            let letters = phrases[i % phrases.len()].1;
+            for (idx, ch) in letters.iter().enumerate() {
+                if idx == 3 {
+                    cur += 2;
+                }
+                let id = vocab.char_id(*ch).unwrap();
+                let p_char = 0.35_f32;
+                let p_blank = 0.55_f32;
+                let other = (1.0 - p_char - p_blank) / (vocab.vocab_size() - 2) as f32;
+                for v in 0..vocab.vocab_size() {
+                    mat[cur][v] = if v == id {
+                        p_char.ln()
+                    } else if v == vocab.blank_id() {
+                        p_blank.ln()
+                    } else {
+                        other.ln()
+                    };
+                }
+                cur += 4;
+            }
+        }
+        let est = solve_global_offset(&mat, &lines, &vocab, ModelKind::MmsMultilingual, &|| false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            (est.shift_ms - (-8_400)).abs() <= 200,
+            "expected -8400ms shift on sparse singing matrix, got {}",
+            est.shift_ms
+        );
+
+        let noise = base_matrix(6500, &vocab, 1.0 / vocab.vocab_size() as f32);
+        let est_noise =
+            solve_global_offset(&noise, &lines, &vocab, ModelKind::MmsMultilingual, &|| false)
+                .unwrap();
+        assert!(
+            est_noise.is_none(),
+            "expected None on uniform noise, got {:?}",
+            est_noise
+        );
     }
 }

@@ -8,6 +8,76 @@ use super::{AlignError, AlignedLine, AlignedWord, InputLine, ModelKind};
 
 pub const ACOUSTIC_FRAME_MS: u64 = 20;
 const SENTENCE_PAD_MS: u64 = 1_200;
+const SENTENCE_TAIL_TOLERANCE_MS: u64 = 160;
+
+pub fn calibrated_confidence(ll_margin: f32, cond_peak: f32, collapse_frac: f32) -> f32 {
+    let ll_score = if ll_margin <= 0.0 {
+        0.0
+    } else {
+        (ll_margin / (ll_margin + 0.25)).clamp(0.0, 1.0)
+    };
+    let cond_score = ((cond_peak - 0.10) / 0.45).clamp(0.0, 1.0);
+    (0.65 * ll_score + 0.35 * cond_score - collapse_frac * 0.25).clamp(0.0, 1.0)
+}
+
+pub fn extract_sentence_window_log_probs(
+    mono_16khz: &[f32],
+    lines: &[InputLine],
+    backend: &mut dyn InferenceBackend,
+    cancel_check: &dyn Fn() -> bool,
+) -> Result<Vec<Vec<f32>>, AlignError> {
+    if mono_16khz.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total_frames = mono_16khz.len().div_ceil(320);
+    let mut out: Vec<Vec<f32>> = vec![Vec::new(); total_frames];
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        if cancel_check() {
+            return Err(AlignError::Cancelled);
+        }
+        let st_ms = lines[i].start_ms.unwrap_or(0);
+        let mut end_ms = lines[i].end_ms.unwrap_or(st_ms + 4_000);
+        while i + 1 < lines.len() {
+            let next_end = lines[i + 1].end_ms.unwrap_or(end_ms + 4_000);
+            if next_end.saturating_sub(st_ms) <= 14_000 {
+                end_ms = next_end;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+
+        let start_frame = ((st_ms.saturating_sub(1_500) as usize) * 16 / 320)
+            .min(mono_16khz.len() / 320);
+        let s_samp = start_frame * 320;
+        let e_samp = (((end_ms + 1_500) as usize * 16) + 80).min(mono_16khz.len());
+        if e_samp > s_samp + 640 {
+            let norm = normalize_zero_mean_unit_var(&mono_16khz[s_samp..e_samp]);
+            let logits = backend.run_acoustic(&norm)?;
+            for (df, row) in logits.into_iter().enumerate() {
+                let f = start_frame + df;
+                if f < out.len() && out[f].is_empty() {
+                    out[f] = log_softmax_frame(&row);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(dim) = out.iter().find(|v| !v.is_empty()).map(|v| v.len()) {
+        let uniform = vec![(1.0_f32 / dim as f32).ln(); dim];
+        for row in &mut out {
+            if row.is_empty() {
+                *row = uniform.clone();
+            }
+        }
+        Ok(out)
+    } else {
+        extract_chunked_log_probs(mono_16khz, backend, cancel_check)
+    }
+}
 
 pub fn log_softmax_frame(logits: &[f32]) -> Vec<f32> {
     if logits.is_empty() {
@@ -144,13 +214,17 @@ fn reconstruct_word_timings(
     token_word_idx: &[Option<usize>],
     path: &[usize],
     log_probs: &[Vec<f32>],
+    vocab: &VocabSpec,
     base_ms: u64,
 ) -> (Vec<AlignedWord>, f32) {
     let l_len = vocab_ids.len();
+    let blank_id = vocab.blank_id();
+    let unif_lp = (1.0 / vocab.vocab_size().max(1) as f32).ln();
+
     let mut tok_start = vec![None::<usize>; l_len];
     let mut tok_end = vec![None::<usize>; l_len];
-    let mut tok_prob_sum = vec![0.0_f32; l_len];
-    let mut tok_frames = vec![0_usize; l_len];
+    let mut tok_max_lp = vec![f32::NEG_INFINITY; l_len];
+    let mut tok_max_cond = vec![0.0_f32; l_len];
 
     for (t, &s) in path.iter().enumerate() {
         if s % 2 == 1 {
@@ -159,20 +233,28 @@ fn reconstruct_word_timings(
                 tok_start[k] = Some(t);
             }
             tok_end[k] = Some(t + 1);
-            tok_prob_sum[k] += log_probs[t][vocab_ids[k]].exp();
-            tok_frames[k] += 1;
+            let lp = log_probs[t][vocab_ids[k]];
+            let p = lp.exp();
+            let nonblank = (1.0 - log_probs[t][blank_id].exp()).max(1.0e-4);
+            tok_max_lp[k] = tok_max_lp[k].max(lp);
+            tok_max_cond[k] = tok_max_cond[k].max((p / nonblank).min(1.0));
         }
     }
 
-    let mut word_bounds: Vec<Option<(usize, usize, f32)>> = vec![None; word_texts.len()];
+    let mut word_bounds: Vec<Option<(usize, usize)>> = vec![None; word_texts.len()];
+    let mut w_lp_sum = vec![0.0_f32; word_texts.len()];
+    let mut w_cond_sum = vec![0.0_f32; word_texts.len()];
     let mut tok_counts = vec![0_usize; word_texts.len()];
     for k in 0..l_len {
         if let (Some(w), Some(s), Some(e)) = (token_word_idx[k], tok_start[k], tok_end[k]) {
-            let p = tok_prob_sum[k] / (tok_frames[k].max(1) as f32);
             tok_counts[w] += 1;
+            if tok_max_lp[k].is_finite() {
+                w_lp_sum[w] += tok_max_lp[k] - unif_lp;
+            }
+            w_cond_sum[w] += tok_max_cond[k];
             word_bounds[w] = match word_bounds[w] {
-                None => Some((s, e, p)),
-                Some((ps, pe, pp)) => Some((ps.min(s), pe.max(e), (pp + p) * 0.5)),
+                None => Some((s, e)),
+                Some((ps, pe)) => Some((ps.min(s), pe.max(e))),
             };
         }
     }
@@ -188,30 +270,39 @@ fn reconstruct_word_timings(
     ];
 
     let mut collapsed_penalty_count = 0usize;
+    let mut total_ll_margin = 0.0_f32;
+    let mut total_cond = 0.0_f32;
+    let mut total_tokens = 0usize;
+
     for w in 0..word_texts.len() {
-        if let Some((s, e, conf)) = word_bounds[w] {
+        if let Some((s, e)) = word_bounds[w] {
             let start_ms = base_ms + s as u64 * ACOUSTIC_FRAME_MS;
             let end_ms = base_ms + e as u64 * ACOUSTIC_FRAME_MS;
             if tok_counts[w] >= 4 && e.saturating_sub(s) <= 2 {
                 collapsed_penalty_count += 1;
             }
+            let w_cnt = tok_counts[w].max(1) as f32;
+            let w_llm = w_lp_sum[w] / w_cnt;
+            let w_cond = w_cond_sum[w] / w_cnt;
+            total_ll_margin += w_lp_sum[w];
+            total_cond += w_cond_sum[w];
+            total_tokens += tok_counts[w];
             words[w] = AlignedWord {
                 text: word_texts[w].clone(),
                 start_ms,
                 end_ms,
-                confidence: conf,
+                confidence: calibrated_confidence(w_llm, w_cond, 0.0),
             };
         }
     }
 
     for w in 0..word_texts.len() {
         if !word_has_tokens[w] || word_bounds[w].is_none() {
-            let prev_end = (0..w).rev().find_map(|p| {
-                word_bounds[p].map(|(_, e, _)| base_ms + e as u64 * ACOUSTIC_FRAME_MS)
-            });
-            let next_start = ((w + 1)..word_texts.len()).find_map(|n| {
-                word_bounds[n].map(|(s, _, _)| base_ms + s as u64 * ACOUSTIC_FRAME_MS)
-            });
+            let prev_end = (0..w)
+                .rev()
+                .find_map(|p| word_bounds[p].map(|(_, e)| base_ms + e as u64 * ACOUSTIC_FRAME_MS));
+            let next_start = ((w + 1)..word_texts.len())
+                .find_map(|n| word_bounds[n].map(|(s, _)| base_ms + s as u64 * ACOUSTIC_FRAME_MS));
             let (st, en) = match (prev_end, next_start) {
                 (Some(p), Some(n)) => (p, n.max(p + ACOUSTIC_FRAME_MS)),
                 (Some(p), None) => (p, p + ACOUSTIC_FRAME_MS),
@@ -236,18 +327,16 @@ fn reconstruct_word_timings(
         }
     }
 
-    let valid: Vec<f32> = words
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| word_has_tokens[*i])
-        .map(|(_, w)| w.confidence)
-        .collect();
-    let mean_conf = if valid.is_empty() {
+    let valid_words = word_has_tokens.iter().filter(|&&h| h).count();
+    let mean_conf = if valid_words == 0 || total_tokens == 0 {
         0.0
     } else {
-        let base = valid.iter().sum::<f32>() / valid.len() as f32;
-        let penalty = (collapsed_penalty_count as f32 / valid.len() as f32) * 0.25;
-        (base - penalty).clamp(0.0, 1.0)
+        let collapse_frac = collapsed_penalty_count as f32 / valid_words as f32;
+        calibrated_confidence(
+            total_ll_margin / total_tokens as f32,
+            total_cond / total_tokens as f32,
+            collapse_frac,
+        )
     };
     (words, mean_conf)
 }
@@ -264,6 +353,7 @@ pub fn align_sentence_lines(
     }
     let max_frame = log_probs.len();
     let pad_frames = (SENTENCE_PAD_MS / ACOUSTIC_FRAME_MS) as usize;
+    let tail_tol = (SENTENCE_TAIL_TOLERANCE_MS / ACOUSTIC_FRAME_MS) as usize;
 
     let mut raw_ranges: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
     for (idx, line) in lines.iter().enumerate() {
@@ -286,6 +376,7 @@ pub fn align_sentence_lines(
     let mut aligned_lines = Vec::with_capacity(lines.len());
     let mut conf_sum = 0.0_f32;
     let mut conf_cnt = 0usize;
+    let mut prev_end_ms = 0u64;
 
     for (idx, line) in lines.iter().enumerate() {
         let words = if line.words.is_empty() {
@@ -296,23 +387,18 @@ pub fn align_sentence_lines(
         let plan = build_line_token_plan(idx, &words, vocab, kind);
         let (orig_s, orig_e) = raw_ranges[idx];
         let min_s = if idx > 0 {
-            let prev_end = aligned_lines
-                .last()
-                .map(|l: &AlignedLine| (l.end_ms / ACOUSTIC_FRAME_MS) as usize)
-                .unwrap_or(0);
-            prev_end.min(orig_s)
+            (prev_end_ms / ACOUSTIC_FRAME_MS) as usize
         } else {
             0
         };
         let max_e = if idx + 1 < lines.len() {
-            let next_start = raw_ranges[idx + 1].0;
-            (next_start + pad_frames / 2).min(max_frame)
+            (raw_ranges[idx + 1].0 + tail_tol).min(max_frame)
         } else {
             max_frame
         };
 
-        let win_s = orig_s.saturating_sub(pad_frames).max(min_s);
-        let win_e = (orig_e + pad_frames).min(max_e).min(max_frame);
+        let win_s = orig_s.saturating_sub(pad_frames).max(min_s).min(max_frame);
+        let win_e = (orig_e + pad_frames).min(max_e).max(win_s).min(max_frame);
         let base_ms = win_s as u64 * ACOUSTIC_FRAME_MS;
 
         if !plan.vocab_ids.is_empty() && win_e > win_s {
@@ -321,29 +407,41 @@ pub fn align_sentence_lines(
                 &plan.vocab_ids,
                 vocab.blank_id(),
             ) {
-                let (w_out, conf) = reconstruct_word_timings(
+                let (mut w_out, conf) = reconstruct_word_timings(
                     &plan.words,
                     &plan.word_has_tokens,
                     &plan.vocab_ids,
                     &plan.token_word_idx,
                     &path,
                     &log_probs[win_s..win_e],
+                    vocab,
                     base_ms,
                 );
+                for w in &mut w_out {
+                    if w.start_ms < prev_end_ms {
+                        w.start_ms = prev_end_ms;
+                    }
+                    if w.end_ms < w.start_ms {
+                        w.end_ms = w.start_ms;
+                    }
+                }
                 let l_start = w_out
                     .first()
                     .map(|w| w.start_ms)
-                    .unwrap_or(orig_s as u64 * ACOUSTIC_FRAME_MS);
+                    .unwrap_or(orig_s as u64 * ACOUSTIC_FRAME_MS)
+                    .max(prev_end_ms);
                 let l_end = w_out
                     .last()
                     .map(|w| w.end_ms)
-                    .unwrap_or(orig_e as u64 * ACOUSTIC_FRAME_MS);
+                    .unwrap_or(l_start + 100)
+                    .max(l_start + 100);
+                prev_end_ms = l_end;
                 conf_sum += conf;
                 conf_cnt += 1;
                 aligned_lines.push(AlignedLine {
                     text: line.text.clone(),
                     start_ms: l_start,
-                    end_ms: l_end.max(l_start + 100),
+                    end_ms: l_end,
                     words: w_out,
                     confidence: conf,
                 });
@@ -351,8 +449,9 @@ pub fn align_sentence_lines(
             }
         }
 
-        let fallback_start = orig_s as u64 * ACOUSTIC_FRAME_MS;
+        let fallback_start = (orig_s as u64 * ACOUSTIC_FRAME_MS).max(prev_end_ms);
         let fallback_end = (orig_e as u64 * ACOUSTIC_FRAME_MS).max(fallback_start + 500);
+        prev_end_ms = fallback_end;
         let fallback_words = words
             .into_iter()
             .map(|text| AlignedWord {
@@ -409,6 +508,7 @@ pub fn align_plain_lines(
         &token_word_idx,
         &path,
         log_probs,
+        vocab,
         0,
     );
 
@@ -555,5 +655,70 @@ mod tests {
 
         let cancel = extract_chunked_log_probs(&audio, &mut backend, &|| true);
         assert!(matches!(cancel, Err(AlignError::Cancelled)));
+    }
+
+    #[test]
+    fn test_calibrated_confidence_blank_diluted_and_non_overlapping_bounds() {
+        let vocab = VocabSpec::from_json_str(TEST_VOCAB).unwrap();
+        let blank = vocab.blank_id();
+        let id = |c: char| vocab.char_id(c).unwrap();
+
+        let mut em = make_emissions(150, vocab.vocab_size(), blank, &[], 0.90);
+        let letters_l0 = [
+            (id('h'), 10),
+            (id('e'), 14),
+            (id('l'), 18),
+            (id('l'), 22),
+            (id('o'), 26),
+        ];
+        let letters_l1 = [
+            (id('w'), 52),
+            (id('o'), 56),
+            (id('r'), 60),
+            (id('l'), 64),
+            (id('d'), 68),
+        ];
+        for &(tok, t) in letters_l0.iter().chain(letters_l1.iter()) {
+            let p_tok = if t == 56 { 0.38_f32 } else { 0.30_f32 };
+            let p_blank = 0.55_f32;
+            let other = (1.0 - p_tok - p_blank) / (vocab.vocab_size() - 2) as f32;
+            for v in 0..vocab.vocab_size() {
+                em[t][v] = if v == tok {
+                    p_tok.ln()
+                } else if v == blank {
+                    p_blank.ln()
+                } else {
+                    other.ln()
+                };
+            }
+        }
+        let lines = vec![
+            InputLine {
+                text: "hello".into(),
+                start_ms: Some(100),
+                end_ms: Some(900),
+                words: vec!["hello".into()],
+            },
+            InputLine {
+                text: "world".into(),
+                start_ms: Some(900),
+                end_ms: Some(1_600),
+                words: vec!["world".into()],
+            },
+        ];
+        let (aligned, conf) =
+            align_sentence_lines(&em, &lines, &vocab, ModelKind::MmsMultilingual, 0).unwrap();
+        assert!(
+            conf >= 0.45,
+            "calibrated singing confidence should pass 0.45 threshold, got {}",
+            conf
+        );
+        assert!(
+            aligned[1].start_ms >= aligned[0].end_ms,
+            "line bounds overlapped: L0 end {} > L1 start {}",
+            aligned[0].end_ms,
+            aligned[1].start_ms
+        );
+        assert!(calibrated_confidence(-0.5, 0.22, 0.0) < 0.25);
     }
 }

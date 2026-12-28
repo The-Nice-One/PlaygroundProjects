@@ -133,6 +133,21 @@ impl std::fmt::Display for AlignError {
 impl std::error::Error for AlignError {}
 
 #[cfg(feature = "local-alignment")]
+pub(crate) fn resolve_model_kind(lines: &[InputLine], cfg: &AlignerConfig) -> ModelKind {
+    let kind = text::route_model_kind(lines, cfg.model_tier);
+    if cfg.model_tier == ModelTier::Auto
+        && kind == ModelKind::MmsMultilingual
+        && !cfg.auto_download_models
+        && !models::is_model_cached(&cfg.models_dir, models::ModelArtifact::AcousticMmsInt8)
+        && text::is_ascii_latin_lyrics(lines)
+        && models::is_model_cached(&cfg.models_dir, models::ModelArtifact::AcousticEnInt8)
+    {
+        return ModelKind::EnWav2Vec2;
+    }
+    kind
+}
+
+#[cfg(feature = "local-alignment")]
 pub struct AlignerEngine;
 
 #[cfg(feature = "local-alignment")]
@@ -147,7 +162,13 @@ impl AlignerEngine {
         vocab: &text::VocabSpec,
         cancel_check: &dyn Fn() -> bool,
     ) -> Result<AlignmentResult, AlignError> {
-        let log_probs = ctc::extract_chunked_log_probs(pcm_16k, backend, cancel_check)?;
+        let log_probs = if kind == ModelKind::EnWav2Vec2
+            && matches!(job, AlignmentJob::SentenceToWord { .. })
+        {
+            ctc::extract_sentence_window_log_probs(pcm_16k, lines, backend, cancel_check)?
+        } else {
+            ctc::extract_chunked_log_probs(pcm_16k, backend, cancel_check)?
+        };
         match job {
             AlignmentJob::OffsetCalibration => {
                 let est = offset::solve_global_offset(&log_probs, lines, vocab, kind, cancel_check)?
@@ -235,7 +256,7 @@ impl AlignerEngine {
             return Err(AlignError::Cancelled);
         }
 
-        let kind = text::route_model_kind(lines, cfg.model_tier);
+        let kind = resolve_model_kind(lines, cfg);
 
         if cfg.vocal_separation == VocalSeparationMode::Always {
             let vocals_16k = {
@@ -537,6 +558,36 @@ mod tests {
     #[test]
     #[ignore = "requires local ONNX Runtime shared library, models, and RETRO_ALIGN_TEST_AUDIO"]
     fn test_real_model_alignment_and_offset_calibration() {
+        fn parse_ts_ms(tag: &str) -> Option<u64> {
+            let (m_s, rest) = tag.split_once(':')?;
+            let m: u64 = m_s.trim().parse().ok()?;
+            let (s_s, frac_s) = rest.split_once('.').unwrap_or((rest, "0"));
+            let s: u64 = s_s.trim().parse().ok()?;
+            let frac_ms = match frac_s.len() {
+                0 => 0,
+                1 => frac_s.parse::<u64>().ok()? * 100,
+                2 => frac_s.parse::<u64>().ok()? * 10,
+                _ => frac_s[..3].parse::<u64>().ok()?,
+            };
+            Some(m * 60_000 + s * 1_000 + frac_ms)
+        }
+
+        fn strip_angle_tags(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            let mut rest = s;
+            while let Some(a) = rest.find('<') {
+                out.push_str(&rest[..a]);
+                if let Some(b) = rest[a..].find('>') {
+                    rest = &rest[a + b + 1..];
+                } else {
+                    rest = &rest[a..];
+                    break;
+                }
+            }
+            out.push_str(rest);
+            out
+        }
+
         let audio = std::env::var("RETRO_ALIGN_TEST_AUDIO")
             .expect("Set RETRO_ALIGN_TEST_AUDIO to an audio file path to run this test");
         let models_dir = std::env::var("RETRO_ALIGN_TEST_MODELS")
@@ -544,22 +595,128 @@ mod tests {
             .unwrap_or_else(|_| std::env::temp_dir().join("retro_player_align_models"));
         let mut cfg = AlignerConfig::new(models_dir);
         cfg.auto_download_models = true;
-        let lines = vec![InputLine {
+
+        let shift_input: i64 = std::env::var("RETRO_ALIGN_TEST_SHIFT_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
+        let (mut lines, is_synced) = if let Ok(lrc_path) = std::env::var("RETRO_ALIGN_TEST_LRC") {
+            let raw = std::fs::read_to_string(&lrc_path).expect("read RETRO_ALIGN_TEST_LRC");
+            let mut parsed = Vec::new();
+            let mut any_synced = false;
+            for raw_line in raw.lines() {
+                let t = raw_line.trim();
+                let (st_ms, body) = if let Some(rest) = t.strip_prefix('[') {
+                    if let Some((tag, after)) = rest.split_once(']') {
+                        if let Some(ms) = parse_ts_ms(tag) {
+                            any_synced = true;
+                            (Some((ms as i64 + shift_input).max(0) as u64), after.trim())
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        (None, t)
+                    }
+                } else {
+                    (None, t)
+                };
+                let cleaned = strip_angle_tags(body).trim().to_string();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let words: Vec<String> = cleaned.split_whitespace().map(str::to_string).collect();
+                parsed.push(InputLine {
+                    text: cleaned,
+                    start_ms: st_ms,
+                    end_ms: None,
+                    words,
+                });
+            }
+            (parsed, any_synced)
+        } else {
+            (
+                vec![InputLine {
+                    text: "Hello world".into(),
+                    start_ms: None,
+                    end_ms: None,
+                    words: vec!["Hello".into(), "world".into()],
+                }],
+                false,
+            )
+        };
+
+        if is_synced {
+            for i in 0..lines.len() {
+                if lines[i].end_ms.is_none() {
+                    lines[i].end_ms = lines
+                        .get(i + 1)
+                        .and_then(|n| n.start_ms)
+                        .or_else(|| lines[i].start_ms.map(|s| s + 4_000));
+                }
+            }
+        }
+
+        let job = if is_synced {
+            AlignmentJob::SentenceToWord {
+                calibrate_offset: true,
+            }
+        } else {
+            AlignmentJob::PlainToWord
+        };
+        let expected_lines = lines.len();
+        let result = run_file_alignment(Path::new(&audio), &lines, job, &cfg, &|| false)
+            .expect("real model alignment should succeed");
+        eprintln!(
+            "REAL ALIGN OK: audio={} lines={} conf={:.3} shift={}ms sep={} model={:?}",
+            audio,
+            result.lines.len(),
+            result.confidence,
+            result.detected_shift_ms,
+            result.used_vocal_separation,
+            result.used_model
+        );
+        assert_eq!(result.lines.len(), expected_lines);
+        assert!(result.confidence >= cfg.min_confidence);
+    }
+
+    #[cfg(feature = "local-alignment")]
+    #[test]
+    fn test_resolve_model_kind_offline_en_fallback_and_sentence_dispatch() {
+        let dir = std::env::temp_dir().join(format!("retro_fallback_kind_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let en_dir = dir.join("acoustic-en-int8");
+        std::fs::create_dir_all(&en_dir).unwrap();
+        std::fs::write(en_dir.join("model_quantized.onnx"), b"stub").unwrap();
+        std::fs::write(en_dir.join("vocab.json"), b"{}").unwrap();
+
+        let en_lines = vec![InputLine {
             text: "Hello world".into(),
-            start_ms: None,
-            end_ms: None,
+            start_ms: Some(100),
+            end_ms: Some(900),
             words: vec!["Hello".into(), "world".into()],
         }];
-        let result = run_file_alignment(
-            Path::new(&audio),
-            &lines,
-            AlignmentJob::PlainToWord,
-            &cfg,
-            &|| false,
-        )
-        .expect("real model alignment should succeed");
-        assert_eq!(result.lines.len(), 1);
-        assert_eq!(result.lines[0].words.len(), 2);
-        assert!(result.confidence >= cfg.min_confidence);
+        let mut cfg = AlignerConfig::new(dir.clone());
+        cfg.auto_download_models = false;
+        assert_eq!(resolve_model_kind(&en_lines, &cfg), ModelKind::EnWav2Vec2);
+
+        cfg.auto_download_models = true;
+        assert_eq!(
+            resolve_model_kind(&en_lines, &cfg),
+            ModelKind::MmsMultilingual
+        );
+
+        let jp_lines = vec![InputLine {
+            text: "こんにちは".into(),
+            start_ms: None,
+            end_ms: None,
+            words: vec![],
+        }];
+        cfg.auto_download_models = false;
+        assert_eq!(
+            resolve_model_kind(&jp_lines, &cfg),
+            ModelKind::MmsMultilingual
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

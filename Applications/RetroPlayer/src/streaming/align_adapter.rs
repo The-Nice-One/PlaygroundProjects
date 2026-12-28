@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use log::warn;
+use log::{info, warn};
 
 use crate::alignment::{
     AlignError, AlignerConfig, AlignmentJob, AlignmentResult, InputLine, ModelTier,
@@ -175,6 +175,10 @@ pub fn enhance_lyrics_with_alignment(
                 let shift_ms = res.detected_shift_ms;
                 let confidence = res.confidence;
                 apply_canonical_shift(lyrics, shift_ms);
+                info!(
+                    "Local offset calibration {:?}: shift={}ms",
+                    audio_path, shift_ms
+                );
                 AlignmentOutcome::CalibratedOffset {
                     shift_ms,
                     confidence,
@@ -183,7 +187,12 @@ pub fn enhance_lyrics_with_alignment(
             AlignmentJob::PlainToWord | AlignmentJob::SentenceToWord { .. } => {
                 let confidence = res.confidence;
                 let shift_ms = res.detected_shift_ms;
+                let sep = res.used_vocal_separation;
                 apply_alignment_result(lyrics, original_granularity, res);
+                info!(
+                    "Local word alignment {:?}: conf={:.3}, shift={}ms, vocals_sep={}",
+                    audio_path, confidence, shift_ms, sep
+                );
                 AlignmentOutcome::AlignedWords {
                     confidence,
                     shift_ms,
