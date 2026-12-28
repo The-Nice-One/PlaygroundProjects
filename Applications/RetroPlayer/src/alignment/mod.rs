@@ -41,6 +41,13 @@ pub enum VocalSeparationMode {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfidenceMode {
+    #[default]
+    Mean,
+    Top50,
+}
+
 #[derive(Debug, Clone)]
 pub struct AlignerConfig {
     pub models_dir: PathBuf,
@@ -48,6 +55,7 @@ pub struct AlignerConfig {
     pub vocal_separation: VocalSeparationMode,
     pub auto_download_models: bool,
     pub min_confidence: f32,
+    pub confidence_mode: ConfidenceMode,
 }
 
 impl AlignerConfig {
@@ -58,6 +66,7 @@ impl AlignerConfig {
             vocal_separation: VocalSeparationMode::Adaptive,
             auto_download_models: true,
             min_confidence: 0.45,
+            confidence_mode: ConfidenceMode::Mean,
         }
     }
 }
@@ -158,6 +167,7 @@ impl AlignerEngine {
         job: AlignmentJob,
         kind: ModelKind,
         used_vocal_separation: bool,
+        confidence_mode: ConfidenceMode,
         backend: &mut dyn backend::InferenceBackend,
         vocab: &text::VocabSpec,
         cancel_check: &dyn Fn() -> bool,
@@ -219,7 +229,14 @@ impl AlignerEngine {
                 } else {
                     0
                 };
-                let (aligned, conf) = ctc::align_sentence_lines(&log_probs, lines, vocab, kind, shift_ms)?;
+                let (aligned, conf) = ctc::align_sentence_lines_with_mode(
+                    &log_probs,
+                    lines,
+                    vocab,
+                    kind,
+                    shift_ms,
+                    confidence_mode,
+                )?;
                 Ok(AlignmentResult {
                     lines: aligned,
                     detected_shift_ms: shift_ms,
@@ -270,6 +287,7 @@ impl AlignerEngine {
                 job,
                 kind,
                 true,
+                cfg.confidence_mode,
                 &mut *ac,
                 &vocab,
                 cancel_check,
@@ -292,6 +310,7 @@ impl AlignerEngine {
                 job,
                 kind,
                 false,
+                cfg.confidence_mode,
                 &mut *ac,
                 &vocab,
                 cancel_check,
@@ -351,6 +370,7 @@ impl AlignerEngine {
                 job,
                 kind,
                 true,
+                cfg.confidence_mode,
                 &mut *ac,
                 &vocab,
                 cancel_check,
@@ -415,6 +435,7 @@ mod tests {
         let cfg = AlignerConfig::new(PathBuf::from("models"));
         assert_eq!(cfg.model_tier, ModelTier::Auto);
         assert_eq!(cfg.vocal_separation, VocalSeparationMode::Adaptive);
+        assert_eq!(cfg.confidence_mode, ConfidenceMode::Mean);
         assert!(cfg.auto_download_models);
         assert!((cfg.min_confidence - 0.45).abs() < 1.0e-6);
     }
@@ -595,6 +616,11 @@ mod tests {
             .unwrap_or_else(|_| std::env::temp_dir().join("retro_player_align_models"));
         let mut cfg = AlignerConfig::new(models_dir);
         cfg.auto_download_models = true;
+        if let Ok(mode) = std::env::var("RETRO_ALIGN_TEST_CONF_MODE") {
+            if mode.trim().eq_ignore_ascii_case("top50") {
+                cfg.confidence_mode = ConfidenceMode::Top50;
+            }
+        }
 
         let shift_input: i64 = std::env::var("RETRO_ALIGN_TEST_SHIFT_MS")
             .ok()

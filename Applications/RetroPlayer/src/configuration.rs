@@ -73,6 +73,7 @@ model_tier = \"auto\"
 vocal_separation = \"adaptive\"
 auto_download_models = true
 min_confidence = 0.45
+confidence_mode = \"mean\"
 
 # Floating desktop lyrics overlay widget configuration.
 [lyrics_layer]
@@ -214,6 +215,10 @@ fn default_alignment_min_confidence() -> f32 {
     0.45
 }
 
+fn default_alignment_confidence_mode() -> String {
+    "mean".to_string()
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AlignmentTemplate {
     #[serde(default)]
@@ -232,6 +237,8 @@ pub struct AlignmentTemplate {
     pub auto_download_models: bool,
     #[serde(default = "default_alignment_min_confidence")]
     pub min_confidence: f32,
+    #[serde(default = "default_alignment_confidence_mode")]
+    pub confidence_mode: String,
 }
 
 impl Default for AlignmentTemplate {
@@ -245,6 +252,7 @@ impl Default for AlignmentTemplate {
             vocal_separation: default_alignment_vocal_separation(),
             auto_download_models: true,
             min_confidence: default_alignment_min_confidence(),
+            confidence_mode: default_alignment_confidence_mode(),
         }
     }
 }
@@ -543,6 +551,7 @@ pub struct AlignmentConfig {
     pub vocal_separation: String,
     pub auto_download_models: bool,
     pub min_confidence: f32,
+    pub confidence_mode: String,
 }
 
 impl From<AlignmentTemplate> for AlignmentConfig {
@@ -556,6 +565,7 @@ impl From<AlignmentTemplate> for AlignmentConfig {
             vocal_separation: val.vocal_separation,
             auto_download_models: val.auto_download_models,
             min_confidence: val.min_confidence.clamp(0.0, 1.0),
+            confidence_mode: val.confidence_mode,
         }
     }
 }
@@ -827,6 +837,7 @@ mod tests {
         assert_eq!(legacy.lyrics.alignment.vocal_separation, "adaptive");
         assert!(legacy.lyrics.alignment.auto_download_models);
         assert!((legacy.lyrics.alignment.min_confidence - 0.45).abs() < 1.0e-6);
+        assert_eq!(legacy.lyrics.alignment.confidence_mode, "mean");
 
         let custom_toml = r#"
             songs_directory = "C:/Music"
@@ -844,6 +855,7 @@ mod tests {
             vocal_separation = "always"
             auto_download_models = false
             min_confidence = 0.62
+            confidence_mode = "top50"
         "#;
         let custom: Configuration = toml::from_str::<ConfigurationTemplate>(custom_toml).unwrap().into();
         assert_eq!(custom.lyrics.ai_upgrade_cooldown_hours, 72);
@@ -855,6 +867,7 @@ mod tests {
         assert_eq!(custom.lyrics.alignment.vocal_separation, "always");
         assert!(!custom.lyrics.alignment.auto_download_models);
         assert!((custom.lyrics.alignment.min_confidence - 0.62).abs() < 1.0e-6);
+        assert_eq!(custom.lyrics.alignment.confidence_mode, "top50");
     }
 
     #[test]

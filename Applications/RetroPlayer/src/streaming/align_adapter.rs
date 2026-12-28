@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use log::{info, warn};
 
 use crate::alignment::{
-    AlignError, AlignerConfig, AlignmentJob, AlignmentResult, InputLine, ModelTier,
+    AlignError, AlignerConfig, AlignmentJob, AlignmentResult, ConfidenceMode, InputLine, ModelTier,
     VocalSeparationMode, run_file_alignment,
 };
 use crate::configuration::AlignmentConfig;
@@ -38,6 +38,13 @@ pub fn parse_vocal_separation(s: &str) -> VocalSeparationMode {
         "always" => VocalSeparationMode::Always,
         "off" => VocalSeparationMode::Off,
         _ => VocalSeparationMode::Adaptive,
+    }
+}
+
+pub fn parse_confidence_mode(s: &str) -> ConfidenceMode {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "top50" => ConfidenceMode::Top50,
+        _ => ConfidenceMode::Mean,
     }
 }
 
@@ -167,6 +174,7 @@ pub fn enhance_lyrics_with_alignment(
         vocal_separation: parse_vocal_separation(&cfg.vocal_separation),
         auto_download_models: cfg.auto_download_models,
         min_confidence: cfg.min_confidence,
+        confidence_mode: parse_confidence_mode(&cfg.confidence_mode),
     };
 
     match run_file_alignment(audio_path, &input_lines, job, &engine_cfg, cancel_check) {
@@ -227,6 +235,7 @@ mod tests {
             vocal_separation: "adaptive".to_string(),
             auto_download_models: false,
             min_confidence: 0.45,
+            confidence_mode: "mean".to_string(),
         }
     }
 
@@ -299,6 +308,10 @@ mod tests {
         assert_eq!(parse_vocal_separation("ALWAYS"), VocalSeparationMode::Always);
         assert_eq!(parse_vocal_separation("off"), VocalSeparationMode::Off);
         assert_eq!(parse_vocal_separation("other"), VocalSeparationMode::Adaptive);
+
+        assert_eq!(parse_confidence_mode("TOP50"), ConfidenceMode::Top50);
+        assert_eq!(parse_confidence_mode("mean"), ConfidenceMode::Mean);
+        assert_eq!(parse_confidence_mode("other"), ConfidenceMode::Mean);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::text::{
     TrackTokenPlan, VocabSpec, build_line_token_plan, build_track_token_plan,
     split_words_preserving,
 };
-use super::{AlignError, AlignedLine, AlignedWord, InputLine, ModelKind};
+use super::{AlignError, AlignedLine, AlignedWord, ConfidenceMode, InputLine, ModelKind};
 
 pub const ACOUSTIC_FRAME_MS: u64 = 20;
 const SENTENCE_PAD_MS: u64 = 1_200;
@@ -341,12 +341,38 @@ fn reconstruct_word_timings(
     (words, mean_conf)
 }
 
+fn aggregate_sentence_confidence(confs: &[f32], mode: ConfidenceMode) -> f32 {
+    if confs.is_empty() {
+        return 0.0;
+    }
+    match mode {
+        ConfidenceMode::Mean => confs.iter().sum::<f32>() / confs.len() as f32,
+        ConfidenceMode::Top50 => {
+            let mut sorted = confs.to_vec();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let k = sorted.len().div_ceil(2);
+            sorted[sorted.len() - k..].iter().sum::<f32>() / k as f32
+        }
+    }
+}
+
 pub fn align_sentence_lines(
     log_probs: &[Vec<f32>],
     lines: &[InputLine],
     vocab: &VocabSpec,
     kind: ModelKind,
     shift_ms: i64,
+) -> Result<(Vec<AlignedLine>, f32), AlignError> {
+    align_sentence_lines_with_mode(log_probs, lines, vocab, kind, shift_ms, ConfidenceMode::Mean)
+}
+
+pub fn align_sentence_lines_with_mode(
+    log_probs: &[Vec<f32>],
+    lines: &[InputLine],
+    vocab: &VocabSpec,
+    kind: ModelKind,
+    shift_ms: i64,
+    mode: ConfidenceMode,
 ) -> Result<(Vec<AlignedLine>, f32), AlignError> {
     if log_probs.is_empty() || lines.is_empty() {
         return Err(AlignError::DisabledOrEmptyInput);
@@ -374,8 +400,7 @@ pub fn align_sentence_lines(
     }
 
     let mut aligned_lines = Vec::with_capacity(lines.len());
-    let mut conf_sum = 0.0_f32;
-    let mut conf_cnt = 0usize;
+    let mut line_confs = Vec::with_capacity(lines.len());
     let mut prev_end_ms = 0u64;
 
     for (idx, line) in lines.iter().enumerate() {
@@ -436,8 +461,7 @@ pub fn align_sentence_lines(
                     .unwrap_or(l_start + 100)
                     .max(l_start + 100);
                 prev_end_ms = l_end;
-                conf_sum += conf;
-                conf_cnt += 1;
+                line_confs.push(conf);
                 aligned_lines.push(AlignedLine {
                     text: line.text.clone(),
                     start_ms: l_start,
@@ -470,11 +494,7 @@ pub fn align_sentence_lines(
         });
     }
 
-    let track_conf = if conf_cnt == 0 {
-        0.0
-    } else {
-        conf_sum / conf_cnt as f32
-    };
+    let track_conf = aggregate_sentence_confidence(&line_confs, mode);
     Ok((aligned_lines, track_conf))
 }
 
@@ -720,5 +740,72 @@ mod tests {
             aligned[1].start_ms
         );
         assert!(calibrated_confidence(-0.5, 0.22, 0.0) < 0.25);
+    }
+
+    #[test]
+    fn test_sentence_confidence_mode_mean_vs_top50() {
+        let vocab = VocabSpec::from_json_str(TEST_VOCAB).unwrap();
+        let blank = vocab.blank_id();
+        let id = |c: char| vocab.char_id(c).unwrap();
+
+        let mut em = make_emissions(150, vocab.vocab_size(), blank, &[], 0.90);
+        // Line 0 has strong singing emissions; Line 1 stays all blank (EDM drop simulation).
+        let letters_l0 = [
+            (id('h'), 10),
+            (id('e'), 14),
+            (id('l'), 18),
+            (id('l'), 22),
+            (id('o'), 26),
+        ];
+        for &(tok, t) in &letters_l0 {
+            let p_tok = 0.70_f32;
+            let p_blank = 0.20_f32;
+            let other = (1.0 - p_tok - p_blank) / (vocab.vocab_size() - 2) as f32;
+            for v in 0..vocab.vocab_size() {
+                em[t][v] = if v == tok {
+                    p_tok.ln()
+                } else if v == blank {
+                    p_blank.ln()
+                } else {
+                    other.ln()
+                };
+            }
+        }
+        let lines = vec![
+            InputLine {
+                text: "hello".into(),
+                start_ms: Some(100),
+                end_ms: Some(900),
+                words: vec!["hello".into()],
+            },
+            InputLine {
+                text: "world".into(),
+                start_ms: Some(1_100),
+                end_ms: Some(2_200),
+                words: vec!["world".into()],
+            },
+        ];
+
+        let (_al_mean, conf_mean) = align_sentence_lines_with_mode(
+            &em,
+            &lines,
+            &vocab,
+            ModelKind::MmsMultilingual,
+            0,
+            ConfidenceMode::Mean,
+        )
+        .unwrap();
+        let (_al_top50, conf_top50) = align_sentence_lines_with_mode(
+            &em,
+            &lines,
+            &vocab,
+            ModelKind::MmsMultilingual,
+            0,
+            ConfidenceMode::Top50,
+        )
+        .unwrap();
+
+        assert!(conf_mean < 0.50, "mean should be pulled down by line 1: {}", conf_mean);
+        assert!(conf_top50 > 0.75, "top50 should preserve line 0 score: {}", conf_top50);
     }
 }
