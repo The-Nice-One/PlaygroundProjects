@@ -183,7 +183,7 @@ fn main() {
     let mut streaming_session = streaming::StreamingSession::with_batch_size(
         configuration!().streaming.recommendations_per_fetch,
     )
-    .with_models_dir(PROJECT_DIRECTORY.data_local_dir().join("alignment_models"));
+    .with_models_dir(PROJECT_DIRECTORY.data_dir().join("alignment_models"));
     let mut streaming_coordinator = streaming::StreamingCoordinator::new();
     if configuration!().streaming.enabled {
         trigger_recommendation_refresh(
@@ -428,10 +428,16 @@ fn main() {
                     origin,
                     ..
                 } => {
-                    let current_playlist = playlist_dropdown.current_path().map(std::path::PathBuf::from);
+                    let current_playlist = playlist_dropdown
+                        .current_path()
+                        .map(std::path::PathBuf::from);
                     let target_playlist = match &origin {
-                        crate::streaming::session::DownloadOrigin::Manual { playlist_dir, .. } => playlist_dir,
-                        crate::streaming::session::DownloadOrigin::Streaming { playlist_dir } => playlist_dir,
+                        crate::streaming::session::DownloadOrigin::Manual {
+                            playlist_dir, ..
+                        } => playlist_dir,
+                        crate::streaming::session::DownloadOrigin::Streaming { playlist_dir } => {
+                            playlist_dir
+                        }
                     };
 
                     let limit = configuration!().streaming.recommendations_cache_limit;
@@ -440,9 +446,15 @@ fn main() {
                         // User switched playlists while this download was in flight.
                         // Keep file on disk in target_playlist cache, but drop from current queue.
                         let rec_dir = target_playlist.join("recommendations");
-                        let _ = crate::streaming::record_download(&rec_dir, &format!("{}.mp3", song_key));
+                        let _ = crate::streaming::record_download(
+                            &rec_dir,
+                            &format!("{}.mp3", song_key),
+                        );
                         let _ = crate::streaming::prune_cache(target_playlist, limit, &[]);
-                        if matches!(origin, crate::streaming::session::DownloadOrigin::Streaming { .. }) {
+                        if matches!(
+                            origin,
+                            crate::streaming::session::DownloadOrigin::Streaming { .. }
+                        ) {
                             streaming_coordinator.is_downloading = false;
                         }
                     } else {
@@ -459,10 +471,16 @@ fn main() {
                                 let active: Vec<&str> =
                                     player.songs.values().map(|s| s.as_str()).collect();
                                 let rec_dir = playlist_dir.join("recommendations");
-                                let _ = crate::streaming::record_download(&rec_dir, &format!("{}.mp3", song_key));
-                                let _ = crate::streaming::prune_cache(&playlist_dir, limit, &active);
+                                let _ = crate::streaming::record_download(
+                                    &rec_dir,
+                                    &format!("{}.mp3", song_key),
+                                );
+                                let _ =
+                                    crate::streaming::prune_cache(&playlist_dir, limit, &active);
                             }
-                            crate::streaming::session::DownloadOrigin::Streaming { playlist_dir } => {
+                            crate::streaming::session::DownloadOrigin::Streaming {
+                                playlist_dir,
+                            } => {
                                 player.insert_streaming_jitter(
                                     song_key.clone(),
                                     path.to_string_lossy().to_string(),
@@ -471,8 +489,12 @@ fn main() {
                                 let active: Vec<&str> =
                                     player.songs.values().map(|s| s.as_str()).collect();
                                 let rec_dir = playlist_dir.join("recommendations");
-                                let _ = crate::streaming::record_download(&rec_dir, &format!("{}.mp3", song_key));
-                                let _ = crate::streaming::prune_cache(&playlist_dir, limit, &active);
+                                let _ = crate::streaming::record_download(
+                                    &rec_dir,
+                                    &format!("{}.mp3", song_key),
+                                );
+                                let _ =
+                                    crate::streaming::prune_cache(&playlist_dir, limit, &active);
                             }
                         }
                         update_song_list(&mut song_list, &player);
@@ -494,7 +516,8 @@ fn main() {
                     );
                 }
                 StreamingEvent::LyricsBackfillUpdated { path, .. } => {
-                    if let (Some((_, current_path)), Some(tid)) = (player.current(), active_track_id)
+                    if let (Some((_, current_path)), Some(tid)) =
+                        (player.current(), active_track_id)
                         && std::path::Path::new(current_path) == path.as_path()
                         && let Some(lyrics) = crate::streaming::load_lyrics_for_track(
                             &path,
@@ -546,16 +569,19 @@ fn main() {
                 }
 
                 if auto_stream_count < 2 {
-                    if let Some(candidate) = streaming_coordinator.pick_candidate(|name| player.songs.contains_key(name)) {
+                    if let Some(candidate) =
+                        streaming_coordinator.pick_candidate(|name| player.songs.contains_key(name))
+                    {
                         streaming_coordinator.is_downloading = true;
                         let config = configuration!();
-                        let base_dir = if let Some(current_playlist_path) = playlist_dropdown.current_path() {
-                            std::path::PathBuf::from(current_playlist_path)
-                        } else if !config.songs_directory.is_empty() {
-                            std::path::PathBuf::from(&config.songs_directory)
-                        } else {
-                            std::path::PathBuf::from(".")
-                        };
+                        let base_dir =
+                            if let Some(current_playlist_path) = playlist_dropdown.current_path() {
+                                std::path::PathBuf::from(current_playlist_path)
+                            } else if !config.songs_directory.is_empty() {
+                                std::path::PathBuf::from(&config.songs_directory)
+                            } else {
+                                std::path::PathBuf::from(".")
+                            };
                         let download_dir = base_dir.join("recommendations");
                         let ytdlp_path = config.streaming.ytdlp_path.clone();
                         let lyrics_config = config.lyrics.clone();
@@ -569,9 +595,15 @@ fn main() {
                             lyrics_config,
                             crate::streaming::session::DownloadOrigin::Streaming { playlist_dir },
                         );
-                    } else if streaming_coordinator.candidate_pool.len() < 3 && !streaming_session.refreshing {
-                        let can_refresh = last_topup_refresh_attempt.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(60));
-                        let has_artists = crate::streaming::LibraryIndex::from_song_keys(&player.songs).artist_count() > 0;
+                    } else if streaming_coordinator.candidate_pool.len() < 3
+                        && !streaming_session.refreshing
+                    {
+                        let can_refresh = last_topup_refresh_attempt
+                            .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(60));
+                        let has_artists =
+                            crate::streaming::LibraryIndex::from_song_keys(&player.songs)
+                                .artist_count()
+                                > 0;
                         if can_refresh && has_artists {
                             last_topup_refresh_attempt = Some(std::time::Instant::now());
                             trigger_recommendation_refresh(
