@@ -106,6 +106,7 @@ pub struct StreamingSession {
     backfill_generation: Arc<AtomicU64>,
     pub ui_batch_size: usize,
     pub last_manual_anchor: Option<String>,
+    models_dir: Option<PathBuf>,
     tx: Sender<StreamingEvent>,
     rx: Receiver<StreamingEvent>,
 }
@@ -130,9 +131,15 @@ impl StreamingSession {
             backfill_generation: Arc::new(AtomicU64::new(0)),
             ui_batch_size: ui_batch_size.max(1),
             last_manual_anchor: None,
+            models_dir: None,
             tx,
             rx,
         }
+    }
+
+    pub fn with_models_dir(mut self, models_dir: PathBuf) -> Self {
+        self.models_dir = Some(models_dir);
+        self
     }
 
     pub fn backfill_generation(&self) -> u64 {
@@ -302,6 +309,7 @@ impl StreamingSession {
         }
         self.in_flight.insert(in_flight_key.clone());
 
+        let models_dir = self.models_dir.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(StreamingEvent::DownloadStarted(in_flight_key.clone()));
@@ -386,12 +394,30 @@ impl StreamingSession {
                         apple_developer_token: lyrics_config.apple_developer_token.as_deref(),
                         genius_access_token: lyrics_config.genius_access_token.as_deref(),
                     };
-                    if let Some(track_lyrics) = super::lyrics::fetch_best_lyrics(&query) {
-                        let content = if lyrics_config.prefer_synced {
-                            track_lyrics.to_elrc_string()
-                        } else {
-                            track_lyrics.plain_text.clone()
-                        };
+                    if let Some(mut track_lyrics) = super::lyrics::fetch_best_lyrics(&query) {
+                        if lyrics_config.prefer_synced
+                            && lyrics_config.alignment.enabled
+                            && lyrics_config.alignment.auto_align_on_download
+                            && let Some(ref mdir) = models_dir
+                        {
+                            let outcome = super::align_adapter::enhance_lyrics_with_alignment(
+                                &output_path,
+                                &mut track_lyrics,
+                                &lyrics_config.alignment,
+                                mdir,
+                                &|| false,
+                            );
+                            if let super::align_adapter::AlignmentOutcome::FailedRetryable(ref err) =
+                                outcome
+                            {
+                                log::warn!(
+                                    "Download lyrics alignment skipped for {:?}: {}",
+                                    output_path,
+                                    err
+                                );
+                            }
+                        }
+                        let content = serialize_track_lyrics(&track_lyrics, lyrics_config.prefer_synced);
                         if lyrics_config.save_lrc_file {
                             let _ = ytdlp::save_lrc_file(&output_path, &content);
                         }
@@ -453,6 +479,7 @@ impl StreamingSession {
 
         let backfill_gen = self.backfill_generation();
         let gen_arc = Arc::clone(&self.backfill_generation);
+        let models_dir = self.models_dir.clone();
         let tx = self.tx.clone();
 
         std::thread::spawn(move || {
@@ -467,6 +494,7 @@ impl StreamingSession {
             let mut updated = 0usize;
             let mut skipped = 0usize;
             let mut failed = 0usize;
+            let mut runtime_unavailable = false;
 
             for path in filtered {
                 if gen_arc.load(Ordering::SeqCst) != backfill_gen {
@@ -476,7 +504,22 @@ impl StreamingSession {
                 let local_state = super::lyrics::inspect_local_lyrics_state(&path);
                 let key = super::cache::normalize_cache_key(&path);
 
-                if !super::lyrics::should_attempt_upgrade(local_state, lyrics_config.prefer_synced) {
+                if local_state.quality == super::lyrics::LocalLyricsQuality::Instrumental {
+                    cache.clear(&key);
+                    skipped += 1;
+                    continue;
+                }
+
+                let wants_online_upgrade =
+                    super::lyrics::should_attempt_upgrade(local_state, lyrics_config.prefer_synced);
+                let wants_local_align = needs_local_alignment_catchup(
+                    local_state,
+                    &lyrics_config,
+                    models_dir.is_some(),
+                    runtime_unavailable,
+                );
+
+                if !wants_online_upgrade && !wants_local_align {
                     cache.clear(&key);
                     skipped += 1;
                     continue;
@@ -486,13 +529,15 @@ impl StreamingSession {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                if cache.should_skip(&key, lyrics_config.backfill_cooldown_hours, now_secs) {
+                let cooldown_hours = effective_backfill_cooldown_hours(local_state, &lyrics_config);
+                if cache.should_skip(&key, cooldown_hours, now_secs) {
                     skipped += 1;
                     continue;
                 }
 
                 let meta = ytdlp::read_track_metadata(&path);
-                if meta.title.is_empty() {
+                let can_query_online = wants_online_upgrade && !meta.title.is_empty();
+                if !can_query_online && !wants_local_align {
                     if let Some(status) = super::lyrics::state_to_backfill_status(local_state) {
                         cache.record(key, status, now_secs);
                     }
@@ -501,82 +546,158 @@ impl StreamingSession {
                 }
 
                 checked += 1;
-                let query = super::lyrics::LyricsQuery {
-                    artists: &meta.artists,
-                    title: &meta.title,
-                    album: meta.album.as_deref(),
-                    duration_secs: meta.duration_secs,
-                    video_url_or_id: meta.video_url.as_deref(),
-                    ytdlp_path: Some(&ytdlp_path),
-                    apple_developer_token: lyrics_config.apple_developer_token.as_deref(),
-                    genius_access_token: lyrics_config.genius_access_token.as_deref(),
-                };
-                let fetched = super::lyrics::fetch_best_lyrics(&query);
+                let mut track_updated = false;
+                let mut track_write_failed = false;
 
-                if gen_arc.load(Ordering::SeqCst) != backfill_gen {
-                    return;
+                if can_query_online {
+                    let query = super::lyrics::LyricsQuery {
+                        artists: &meta.artists,
+                        title: &meta.title,
+                        album: meta.album.as_deref(),
+                        duration_secs: meta.duration_secs,
+                        video_url_or_id: meta.video_url.as_deref(),
+                        ytdlp_path: Some(&ytdlp_path),
+                        apple_developer_token: lyrics_config.apple_developer_token.as_deref(),
+                        genius_access_token: lyrics_config.genius_access_token.as_deref(),
+                    };
+                    let fetched = super::lyrics::fetch_best_lyrics(&query);
+
+                    if gen_arc.load(Ordering::SeqCst) != backfill_gen {
+                        return;
+                    }
+
+                    if let Some(mut lyrics) =
+                        fetched.filter(|l| super::lyrics::is_strict_upgrade(local_state, l))
+                    {
+                        let upgrading_ai_plain_to_sentence = local_state.quality
+                            == super::lyrics::LocalLyricsQuality::AiWordFromPlain
+                            && lyrics.granularity == super::lyrics::SyncGranularity::Sentence;
+
+                        if lyrics_config.prefer_synced
+                            && lyrics_config.alignment.enabled
+                            && lyrics_config.alignment.auto_align_on_backfill
+                            && !runtime_unavailable
+                            && let Some(ref mdir) = models_dir
+                        {
+                            let outcome = super::align_adapter::enhance_lyrics_with_alignment(
+                                &path,
+                                &mut lyrics,
+                                &lyrics_config.alignment,
+                                mdir,
+                                &|| gen_arc.load(Ordering::SeqCst) != backfill_gen,
+                            );
+                            match outcome {
+                                super::align_adapter::AlignmentOutcome::UnavailablePermanent(_) => {
+                                    runtime_unavailable = true;
+                                }
+                                super::align_adapter::AlignmentOutcome::FailedRetryable(ref err) => {
+                                    log::warn!(
+                                        "Backfill online alignment skipped for {:?}: {}",
+                                        path,
+                                        err
+                                    );
+                                }
+                                _ => {}
+                            }
+                            if gen_arc.load(Ordering::SeqCst) != backfill_gen {
+                                return;
+                            }
+                        }
+
+                        if !(upgrading_ai_plain_to_sentence
+                            && lyrics.granularity == super::lyrics::SyncGranularity::Sentence)
+                        {
+                            let (wrote_any, write_failed) =
+                                persist_upgraded_lyrics(&path, &lyrics, &lyrics_config);
+                            if wrote_any {
+                                track_updated = true;
+                                record_post_write_cache(
+                                    &mut cache,
+                                    &key,
+                                    &path,
+                                    &lyrics_config,
+                                    models_dir.is_some(),
+                                    runtime_unavailable,
+                                    now_secs,
+                                );
+                                let _ = tx.send(StreamingEvent::LyricsBackfillUpdated {
+                                    generation: backfill_gen,
+                                    path: path.clone(),
+                                    granularity: lyrics.granularity,
+                                });
+                                updated += 1;
+                            } else if write_failed {
+                                track_write_failed = true;
+                                failed += 1;
+                            }
+                        }
+                    }
                 }
 
-                if let Some(lyrics) =
-                    fetched.filter(|l| super::lyrics::is_strict_upgrade(local_state, l))
+                if !track_updated
+                    && !track_write_failed
+                    && wants_local_align
+                    && !runtime_unavailable
+                    && let Some(ref mdir) = models_dir
+                    && let Some((mut local_lyrics, _)) = super::lyrics::load_local_lyrics_for_alignment(
+                        &path,
+                        meta.duration_secs.map(|s| (s * 1000.0).round().max(0.0) as u64),
+                    )
                 {
-                    let content = if lyrics_config.prefer_synced {
-                        lyrics.to_elrc_string()
-                    } else {
-                        lyrics.plain_text.clone()
-                    };
-                    let mut wrote_any = false;
-                    let mut write_failed = false;
-
-                    if lyrics_config.save_lrc_file {
-                        match ytdlp::save_lrc_file(&path, &content) {
-                            Ok(()) => wrote_any = true,
-                            Err(e) => {
-                                log::warn!("Backfill failed saving .lrc for {:?}: {}", path, e);
-                                write_failed = true;
+                    let outcome = super::align_adapter::enhance_lyrics_with_alignment(
+                        &path,
+                        &mut local_lyrics,
+                        &lyrics_config.alignment,
+                        mdir,
+                        &|| gen_arc.load(Ordering::SeqCst) != backfill_gen,
+                    );
+                    if gen_arc.load(Ordering::SeqCst) != backfill_gen {
+                        return;
+                    }
+                    match outcome {
+                        super::align_adapter::AlignmentOutcome::AlignedWords { .. }
+                        | super::align_adapter::AlignmentOutcome::CalibratedOffset { .. } => {
+                            let (wrote_any, write_failed) =
+                                persist_upgraded_lyrics(&path, &local_lyrics, &lyrics_config);
+                            if wrote_any {
+                                track_updated = true;
+                                record_post_write_cache(
+                                    &mut cache,
+                                    &key,
+                                    &path,
+                                    &lyrics_config,
+                                    true,
+                                    runtime_unavailable,
+                                    now_secs,
+                                );
+                                let _ = tx.send(StreamingEvent::LyricsBackfillUpdated {
+                                    generation: backfill_gen,
+                                    path: path.clone(),
+                                    granularity: local_lyrics.granularity,
+                                });
+                                updated += 1;
+                            } else if write_failed {
+                                failed += 1;
                             }
                         }
-                    }
-                    if lyrics_config.embed_in_audio {
-                        match ytdlp::embed_lyrics_only(&path, &content) {
-                            Ok(()) => wrote_any = true,
-                            Err(e) => {
-                                log::warn!("Backfill failed embedding lyrics for {:?}: {}", path, e);
-                                write_failed = true;
-                            }
+                        super::align_adapter::AlignmentOutcome::UnavailablePermanent(_) => {
+                            runtime_unavailable = true;
                         }
+                        super::align_adapter::AlignmentOutcome::FailedRetryable(ref err) => {
+                            log::warn!("Local backfill alignment skipped for {:?}: {}", path, err);
+                        }
+                        super::align_adapter::AlignmentOutcome::Skipped => {}
                     }
+                }
 
-                    if wrote_any {
-                        let new_state = super::lyrics::inspect_local_lyrics_state(&path);
-                        if !super::lyrics::should_attempt_upgrade(
-                            new_state,
-                            lyrics_config.prefer_synced,
-                        ) {
-                            cache.clear(&key);
-                        } else if let Some(status) =
-                            super::lyrics::state_to_backfill_status(new_state)
-                        {
-                            cache.record(key, status, now_secs);
-                        }
-                        let _ = tx.send(StreamingEvent::LyricsBackfillUpdated {
-                            generation: backfill_gen,
-                            path: path.clone(),
-                            granularity: lyrics.granularity,
-                        });
-                        updated += 1;
-                    } else if write_failed {
-                        if let Some(status) = super::lyrics::state_to_backfill_status(local_state) {
-                            cache.record(key, status, now_secs);
-                        }
-                        failed += 1;
-                    }
-                } else if let Some(status) = super::lyrics::state_to_backfill_status(local_state) {
+                if !track_updated && let Some(status) = super::lyrics::state_to_backfill_status(local_state) {
                     cache.record(key, status, now_secs);
                 }
 
                 let _ = cache.save(&cache_path);
-                std::thread::sleep(std::time::Duration::from_millis(350));
+                if can_query_online {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                }
             }
 
             let _ = cache.save(&cache_path);
@@ -1116,6 +1237,301 @@ mod tests {
 
         assert_eq!(finished, Some((0, 0, 2, 0)));
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    fn write_minimal_tagged_mp3(path: &std::path::Path, artist: &str, title: &str) {
+        use lofty::config::WriteOptions;
+        use lofty::file::TaggedFileExt;
+        use lofty::probe::Probe;
+        use lofty::tag::{Accessor, Tag, TagExt};
+
+        let mut frame = vec![0u8; 417 * 2];
+        for off in [0usize, 417usize] {
+            frame[off] = 0xFF;
+            frame[off + 1] = 0xFB;
+            frame[off + 2] = 0x90;
+            frame[off + 3] = 0x00;
+        }
+        std::fs::write(path, &frame).unwrap();
+        let tagged = Probe::open(path).unwrap().read().unwrap();
+        let mut tag = Tag::new(tagged.primary_tag_type());
+        tag.set_artist(artist.to_string());
+        tag.set_title(title.to_string());
+        let mut opts = WriteOptions::new();
+        opts.use_id3v23(true);
+        tag.save_to_path(path, opts).unwrap();
+    }
+
+    #[test]
+    fn test_backfill_ai_upgrade_cooldown_and_checked_word_skip() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "retro_test_backfill_ai_cooldown_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let lyrics_dir = temp_root.join("lyrics");
+        std::fs::create_dir_all(&lyrics_dir).unwrap();
+
+        let ai_plain_song = temp_root.join("AiPlain Track.mp3");
+        let checked_word_song = temp_root.join("CheckedWord Track.mp3");
+        write_minimal_tagged_mp3(&ai_plain_song, "ArtistA", "AiPlain");
+        write_minimal_tagged_mp3(&checked_word_song, "ArtistB", "CheckedWord");
+
+        std::fs::write(
+            lyrics_dir.join("AiPlain Track.lrc"),
+            "[x-align-source:ai_plain]\n[x-align-offset:checked]\n[00:01.00] <00:01.00>Hello <00:01.50>world\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lyrics_dir.join("CheckedWord Track.lrc"),
+            "[x-align-offset:checked]\n[00:01.00] <00:01.00>Human <00:01.50>word\n",
+        )
+        .unwrap();
+
+        let cache_path = temp_root.join("lyrics_backfill_cache.json");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut cache = crate::streaming::cache::LyricsBackfillCache::default();
+        // Checked 30h ago: past 24h normal cooldown, still inside 168h AI cooldown.
+        cache.record(
+            crate::streaming::cache::normalize_cache_key(&ai_plain_song),
+            crate::streaming::cache::BackfillStatus::AiFromPlain,
+            now.saturating_sub(30 * 3600),
+        );
+        // Stale cache entry on a checked human word track should be cleared.
+        let checked_key = crate::streaming::cache::normalize_cache_key(&checked_word_song);
+        cache.record(
+            checked_key.clone(),
+            crate::streaming::cache::BackfillStatus::Sentence,
+            now,
+        );
+        cache.save(&cache_path).unwrap();
+
+        let mut session = StreamingSession::new();
+        let mut cfg = crate::configuration::LyricsConfig::default();
+        cfg.backfill_missing = true;
+        cfg.backfill_cooldown_hours = 24;
+        cfg.ai_upgrade_cooldown_hours = 168;
+        cfg.alignment.enabled = false;
+
+        session.start_lyrics_backfill(
+            vec![ai_plain_song, checked_word_song],
+            "yt-dlp".to_string(),
+            cfg,
+            cache_path.clone(),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut finished = None;
+        while std::time::Instant::now() < deadline {
+            for ev in session.poll() {
+                if let StreamingEvent::LyricsBackfillFinished {
+                    checked,
+                    updated,
+                    skipped,
+                    failed,
+                    ..
+                } = ev
+                {
+                    finished = Some((checked, updated, skipped, failed));
+                }
+            }
+            if finished.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert_eq!(finished, Some((0, 0, 2, 0)));
+        let reloaded = crate::streaming::cache::LyricsBackfillCache::load(&cache_path);
+        assert!(!reloaded.entries.contains_key(&checked_key));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    fn write_silence_wav(path: &std::path::Path, sample_rate: u32, channels: u16, frames: usize) {
+        use std::io::Write;
+        let data_bytes = (frames * channels as usize * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16_u32.to_le_bytes());
+        buf.extend_from_slice(&1_u16.to_le_bytes());
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
+        buf.extend_from_slice(&(channels * 2).to_le_bytes());
+        buf.extend_from_slice(&16_u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        buf.resize(44 + data_bytes as usize, 0);
+        std::fs::File::create(path).unwrap().write_all(&buf).unwrap();
+    }
+
+    #[test]
+    fn test_backfill_local_catchup_disables_runtime_for_batch_when_ort_missing() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "retro_test_backfill_ort_latch_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let lyrics_dir = temp_root.join("lyrics");
+        let models_dir = temp_root.join("models");
+        std::fs::create_dir_all(&lyrics_dir).unwrap();
+        std::fs::create_dir_all(&models_dir).unwrap();
+
+        let wav1 = temp_root.join("WordOne.wav");
+        let wav2 = temp_root.join("WordTwo.wav");
+        write_silence_wav(&wav1, 16_000, 1, 16_000);
+        write_silence_wav(&wav2, 16_000, 1, 16_000);
+        std::fs::write(
+            lyrics_dir.join("WordOne.lrc"),
+            "[00:00.10] <00:00.10>Line <00:00.40>one\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lyrics_dir.join("WordTwo.lrc"),
+            "[00:00.10] <00:00.10>Line <00:00.40>two\n",
+        )
+        .unwrap();
+
+        let mut session = StreamingSession::new().with_models_dir(models_dir);
+        let mut cfg = crate::configuration::LyricsConfig::default();
+        cfg.backfill_missing = true;
+        cfg.alignment.enabled = true;
+        cfg.alignment.auto_download_models = false;
+
+        let cache_path = temp_root.join("lyrics_backfill_cache.json");
+        session.start_lyrics_backfill(vec![wav1, wav2], "yt-dlp".to_string(), cfg, cache_path);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut finished = None;
+        while std::time::Instant::now() < deadline {
+            for ev in session.poll() {
+                if let StreamingEvent::LyricsBackfillFinished {
+                    checked,
+                    updated,
+                    skipped,
+                    failed,
+                    ..
+                } = ev
+                {
+                    finished = Some((checked, updated, skipped, failed));
+                }
+            }
+            if finished.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // First track hits UnavailablePermanent and disables alignment for second track in batch.
+        assert_eq!(finished, Some((1, 0, 1, 0)));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+}
+
+fn serialize_track_lyrics(lyrics: &super::lyrics::TrackLyrics, prefer_synced: bool) -> String {
+    if prefer_synced {
+        lyrics.to_elrc_string()
+    } else {
+        lyrics.plain_text.clone()
+    }
+}
+
+fn persist_upgraded_lyrics(
+    path: &std::path::Path,
+    lyrics: &super::lyrics::TrackLyrics,
+    cfg: &crate::configuration::LyricsConfig,
+) -> (bool, bool) {
+    let content = serialize_track_lyrics(lyrics, cfg.prefer_synced);
+    let mut wrote_any = false;
+    let mut write_failed = false;
+
+    if cfg.save_lrc_file {
+        match ytdlp::save_lrc_file(path, &content) {
+            Ok(()) => wrote_any = true,
+            Err(e) => {
+                log::warn!("Backfill failed saving .lrc for {:?}: {}", path, e);
+                write_failed = true;
+            }
+        }
+    }
+    if cfg.embed_in_audio {
+        match ytdlp::embed_lyrics_only(path, &content) {
+            Ok(()) => wrote_any = true,
+            Err(e) => {
+                log::warn!("Backfill failed embedding lyrics for {:?}: {}", path, e);
+                write_failed = true;
+            }
+        }
+    }
+    (wrote_any, write_failed)
+}
+
+fn effective_backfill_cooldown_hours(
+    state: super::lyrics::LocalLyricsState,
+    cfg: &crate::configuration::LyricsConfig,
+) -> u64 {
+    if matches!(
+        state.quality,
+        super::lyrics::LocalLyricsQuality::AiWordFromPlain
+            | super::lyrics::LocalLyricsQuality::AiWordFromSentence
+    ) {
+        cfg.ai_upgrade_cooldown_hours
+    } else {
+        cfg.backfill_cooldown_hours
+    }
+}
+
+fn needs_local_alignment_catchup(
+    state: super::lyrics::LocalLyricsState,
+    cfg: &crate::configuration::LyricsConfig,
+    has_models_dir: bool,
+    runtime_unavailable: bool,
+) -> bool {
+    if !has_models_dir
+        || runtime_unavailable
+        || !cfg.prefer_synced
+        || !cfg.alignment.enabled
+        || !cfg.alignment.auto_align_on_backfill
+    {
+        return false;
+    }
+    match state.quality {
+        super::lyrics::LocalLyricsQuality::Plain | super::lyrics::LocalLyricsQuality::Sentence => {
+            true
+        }
+        super::lyrics::LocalLyricsQuality::AiWordFromPlain
+        | super::lyrics::LocalLyricsQuality::AiWordFromSentence
+        | super::lyrics::LocalLyricsQuality::HumanWord
+        | super::lyrics::LocalLyricsQuality::HumanSyllable => {
+            cfg.alignment.calibrate_offsets && !state.offset_checked
+        }
+        super::lyrics::LocalLyricsQuality::Missing
+        | super::lyrics::LocalLyricsQuality::Instrumental => false,
+    }
+}
+
+fn record_post_write_cache(
+    cache: &mut super::cache::LyricsBackfillCache,
+    key: &str,
+    path: &std::path::Path,
+    cfg: &crate::configuration::LyricsConfig,
+    has_models_dir: bool,
+    runtime_unavailable: bool,
+    now_secs: u64,
+) {
+    let new_state = super::lyrics::inspect_local_lyrics_state(path);
+    let more_online = super::lyrics::should_attempt_upgrade(new_state, cfg.prefer_synced);
+    let more_local =
+        needs_local_alignment_catchup(new_state, cfg, has_models_dir, runtime_unavailable);
+    if !more_online && !more_local {
+        cache.clear(key);
+    } else if let Some(status) = super::lyrics::state_to_backfill_status(new_state) {
+        cache.record(key.to_string(), status, now_secs);
     }
 }
 

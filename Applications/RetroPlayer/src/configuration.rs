@@ -60,6 +60,19 @@ backfill_missing = false
 backfill_recommendations = false
 # Minimum hours before re-checking a track that previously returned not_found, plain, or sentence (0 disables cooldown).
 backfill_cooldown_hours = 24
+# Minimum hours before re-polling APIs for AI-aligned word-sync tracks hoping for human upgrades (0 disables cooldown).
+ai_upgrade_cooldown_hours = 168
+
+# Local ONNX forced alignment and MV offset calibration configuration.
+[lyrics.alignment]
+enabled = false
+auto_align_on_download = true
+auto_align_on_backfill = true
+calibrate_offsets = true
+model_tier = \"auto\"
+vocal_separation = \"adaptive\"
+auto_download_models = true
+min_confidence = 0.45
 
 # Floating desktop lyrics overlay widget configuration.
 [lyrics_layer]
@@ -185,6 +198,57 @@ fn default_backfill_cooldown_hours() -> u64 {
     24
 }
 
+fn default_ai_upgrade_cooldown_hours() -> u64 {
+    168
+}
+
+fn default_alignment_model_tier() -> String {
+    "auto".to_string()
+}
+
+fn default_alignment_vocal_separation() -> String {
+    "adaptive".to_string()
+}
+
+fn default_alignment_min_confidence() -> f32 {
+    0.45
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AlignmentTemplate {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_align_on_download: bool,
+    #[serde(default = "default_true")]
+    pub auto_align_on_backfill: bool,
+    #[serde(default = "default_true")]
+    pub calibrate_offsets: bool,
+    #[serde(default = "default_alignment_model_tier")]
+    pub model_tier: String,
+    #[serde(default = "default_alignment_vocal_separation")]
+    pub vocal_separation: String,
+    #[serde(default = "default_true")]
+    pub auto_download_models: bool,
+    #[serde(default = "default_alignment_min_confidence")]
+    pub min_confidence: f32,
+}
+
+impl Default for AlignmentTemplate {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_align_on_download: true,
+            auto_align_on_backfill: true,
+            calibrate_offsets: true,
+            model_tier: default_alignment_model_tier(),
+            vocal_separation: default_alignment_vocal_separation(),
+            auto_download_models: true,
+            min_confidence: default_alignment_min_confidence(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LyricsTemplate {
     #[serde(default = "default_true")]
@@ -205,6 +269,10 @@ pub struct LyricsTemplate {
     pub backfill_recommendations: bool,
     #[serde(default = "default_backfill_cooldown_hours")]
     pub backfill_cooldown_hours: u64,
+    #[serde(default = "default_ai_upgrade_cooldown_hours")]
+    pub ai_upgrade_cooldown_hours: u64,
+    #[serde(default)]
+    pub alignment: AlignmentTemplate,
 }
 
 fn default_true() -> bool {
@@ -223,6 +291,8 @@ impl Default for LyricsTemplate {
             backfill_missing: false,
             backfill_recommendations: false,
             backfill_cooldown_hours: default_backfill_cooldown_hours(),
+            ai_upgrade_cooldown_hours: default_ai_upgrade_cooldown_hours(),
+            alignment: AlignmentTemplate::default(),
         }
     }
 }
@@ -464,6 +534,33 @@ impl std::default::Default for StreamingConfig {
 }
 
 #[derive(Clone, Debug)]
+pub struct AlignmentConfig {
+    pub enabled: bool,
+    pub auto_align_on_download: bool,
+    pub auto_align_on_backfill: bool,
+    pub calibrate_offsets: bool,
+    pub model_tier: String,
+    pub vocal_separation: String,
+    pub auto_download_models: bool,
+    pub min_confidence: f32,
+}
+
+impl From<AlignmentTemplate> for AlignmentConfig {
+    fn from(val: AlignmentTemplate) -> Self {
+        Self {
+            enabled: val.enabled,
+            auto_align_on_download: val.auto_align_on_download,
+            auto_align_on_backfill: val.auto_align_on_backfill,
+            calibrate_offsets: val.calibrate_offsets,
+            model_tier: val.model_tier,
+            vocal_separation: val.vocal_separation,
+            auto_download_models: val.auto_download_models,
+            min_confidence: val.min_confidence.clamp(0.0, 1.0),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct LyricsConfig {
     pub enabled: bool,
     pub prefer_synced: bool,
@@ -474,6 +571,8 @@ pub struct LyricsConfig {
     pub backfill_missing: bool,
     pub backfill_recommendations: bool,
     pub backfill_cooldown_hours: u64,
+    pub ai_upgrade_cooldown_hours: u64,
+    pub alignment: AlignmentConfig,
 }
 
 impl From<LyricsTemplate> for LyricsConfig {
@@ -488,6 +587,8 @@ impl From<LyricsTemplate> for LyricsConfig {
             backfill_missing: val.backfill_missing,
             backfill_recommendations: val.backfill_recommendations,
             backfill_cooldown_hours: val.backfill_cooldown_hours,
+            ai_upgrade_cooldown_hours: val.ai_upgrade_cooldown_hours,
+            alignment: val.alignment.into(),
         }
     }
 }
@@ -705,6 +806,55 @@ mod tests {
         assert!(cfg.lyrics.backfill_recommendations);
         assert_eq!(cfg.lyrics.backfill_cooldown_hours, 12);
         assert_eq!(cfg.lyrics.genius_access_token.as_deref(), Some("tok_123"));
+    }
+
+    #[test]
+    fn test_alignment_config_defaults_and_custom() {
+        let legacy_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [lyrics]
+            enabled = true
+        "#;
+        let legacy: Configuration = toml::from_str::<ConfigurationTemplate>(legacy_toml).unwrap().into();
+        assert_eq!(legacy.lyrics.ai_upgrade_cooldown_hours, 168);
+        assert!(!legacy.lyrics.alignment.enabled);
+        assert!(legacy.lyrics.alignment.auto_align_on_download);
+        assert!(legacy.lyrics.alignment.auto_align_on_backfill);
+        assert!(legacy.lyrics.alignment.calibrate_offsets);
+        assert_eq!(legacy.lyrics.alignment.model_tier, "auto");
+        assert_eq!(legacy.lyrics.alignment.vocal_separation, "adaptive");
+        assert!(legacy.lyrics.alignment.auto_download_models);
+        assert!((legacy.lyrics.alignment.min_confidence - 0.45).abs() < 1.0e-6);
+
+        let custom_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [lyrics]
+            enabled = true
+            ai_upgrade_cooldown_hours = 72
+            [lyrics.alignment]
+            enabled = true
+            auto_align_on_download = false
+            auto_align_on_backfill = true
+            calibrate_offsets = false
+            model_tier = "multilingual"
+            vocal_separation = "always"
+            auto_download_models = false
+            min_confidence = 0.62
+        "#;
+        let custom: Configuration = toml::from_str::<ConfigurationTemplate>(custom_toml).unwrap().into();
+        assert_eq!(custom.lyrics.ai_upgrade_cooldown_hours, 72);
+        assert!(custom.lyrics.alignment.enabled);
+        assert!(!custom.lyrics.alignment.auto_align_on_download);
+        assert!(custom.lyrics.alignment.auto_align_on_backfill);
+        assert!(!custom.lyrics.alignment.calibrate_offsets);
+        assert_eq!(custom.lyrics.alignment.model_tier, "multilingual");
+        assert_eq!(custom.lyrics.alignment.vocal_separation, "always");
+        assert!(!custom.lyrics.alignment.auto_download_models);
+        assert!((custom.lyrics.alignment.min_confidence - 0.62).abs() < 1.0e-6);
     }
 
     #[test]

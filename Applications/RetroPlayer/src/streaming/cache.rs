@@ -152,6 +152,8 @@ pub enum BackfillStatus {
     NotFound,
     Plain,
     Sentence,
+    AiFromPlain,
+    AiFromSentence,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -382,5 +384,18 @@ mod tests {
         assert_eq!(reloaded.entries.get(&k_existing).unwrap().status, BackfillStatus::Plain);
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_backfill_ai_status_serde_roundtrip() {
+        let mut cache = LyricsBackfillCache::default();
+        cache.record("a.mp3".into(), BackfillStatus::AiFromPlain, 100);
+        cache.record("b.mp3".into(), BackfillStatus::AiFromSentence, 200);
+        let raw = serde_json::to_string(&cache).unwrap();
+        assert!(raw.contains("ai_from_plain"));
+        assert!(raw.contains("ai_from_sentence"));
+        let decoded: LyricsBackfillCache = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded.entries["a.mp3"].status, BackfillStatus::AiFromPlain);
+        assert_eq!(decoded.entries["b.mp3"].status, BackfillStatus::AiFromSentence);
     }
 }

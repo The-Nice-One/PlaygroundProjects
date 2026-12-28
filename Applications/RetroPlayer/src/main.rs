@@ -14,6 +14,7 @@ use souvlaki::{
 };
 use std::sync::{Arc, LazyLock, Mutex};
 
+mod alignment;
 mod builders;
 mod components;
 mod configuration;
@@ -181,7 +182,8 @@ fn main() {
     let mut playlist_dropdown = PlaylistDropdown::new(playlist_paths, selected_playlist);
     let mut streaming_session = streaming::StreamingSession::with_batch_size(
         configuration!().streaming.recommendations_per_fetch,
-    );
+    )
+    .with_models_dir(PROJECT_DIRECTORY.data_local_dir().join("alignment_models"));
     let mut streaming_coordinator = streaming::StreamingCoordinator::new();
     if configuration!().streaming.enabled {
         trigger_recommendation_refresh(

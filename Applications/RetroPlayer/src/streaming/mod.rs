@@ -1,3 +1,4 @@
+pub mod align_adapter;
 pub mod cache;
 pub mod coordinator;
 pub mod http;

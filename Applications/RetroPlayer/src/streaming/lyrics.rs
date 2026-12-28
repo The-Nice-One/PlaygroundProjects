@@ -30,6 +30,12 @@ pub struct LyricLine {
     pub sub_units: Vec<TimedUnit>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlignProvenance {
+    AiFromPlain,
+    AiFromSentence,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackLyrics {
     pub artist: String,
@@ -40,6 +46,8 @@ pub struct TrackLyrics {
     pub plain_text: String,
     pub source: String,
     pub offset_ms: i64,
+    pub align_source: Option<AlignProvenance>,
+    pub offset_checked: bool,
 }
 
 impl TrackLyrics {
@@ -56,6 +64,16 @@ impl TrackLyrics {
         }
 
         let mut out = String::new();
+        if let Some(prov) = self.align_source {
+            let tag = match prov {
+                AlignProvenance::AiFromPlain => "ai_plain",
+                AlignProvenance::AiFromSentence => "ai_sentence",
+            };
+            out.push_str(&format!("[x-align-source:{}]\n", tag));
+        }
+        if self.offset_checked {
+            out.push_str("[x-align-offset:checked]\n");
+        }
         if self.offset_ms != 0 {
             out.push_str(&format!("[offset:{}]\n", self.offset_ms));
         }
@@ -275,11 +293,51 @@ fn read_embedded_lyrics(audio_path: &std::path::Path) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LocalLyricsQuality {
+    Missing = 0,
+    Instrumental = 1,
+    Plain = 2,
+    Sentence = 3,
+    AiWordFromPlain = 4,
+    AiWordFromSentence = 5,
+    HumanWord = 6,
+    HumanSyllable = 7,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalLyricsState {
-    Missing,
-    Instrumental,
-    Granularity(SyncGranularity),
+pub struct LocalLyricsState {
+    pub quality: LocalLyricsQuality,
+    pub offset_checked: bool,
+}
+
+pub fn parse_lrc_provenance(content: &str) -> (Option<AlignProvenance>, bool) {
+    let mut align_source = None;
+    let mut offset_checked = false;
+    for line in content.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if lower == "[x-align-source:ai_plain]" {
+            align_source = Some(AlignProvenance::AiFromPlain);
+        } else if lower == "[x-align-source:ai_sentence]" {
+            align_source = Some(AlignProvenance::AiFromSentence);
+        } else if lower == "[x-align-offset:checked]" {
+            offset_checked = true;
+        }
+    }
+    (align_source, offset_checked)
+}
+
+pub fn apply_canonical_shift(lyrics: &mut TrackLyrics, shift_ms: i64) {
+    for line in &mut lyrics.lines {
+        line.start_ms = ((line.start_ms as i64) + shift_ms).max(0) as u64;
+        line.end_ms = ((line.end_ms as i64) + shift_ms).max(line.start_ms as i64) as u64;
+        for unit in &mut line.sub_units {
+            unit.start_ms = ((unit.start_ms as i64) + shift_ms).max(0) as u64;
+            unit.end_ms = ((unit.end_ms as i64) + shift_ms).max(unit.start_ms as i64) as u64;
+        }
+    }
+    lyrics.offset_ms = 0;
+    lyrics.offset_checked = true;
 }
 
 fn read_raw_local_lyrics(audio_path: &std::path::Path) -> Option<(String, &'static str)> {
@@ -308,37 +366,74 @@ fn read_raw_local_lyrics(audio_path: &std::path::Path) -> Option<(String, &'stat
 
 pub fn inspect_local_lyrics_state(audio_path: &std::path::Path) -> LocalLyricsState {
     let Some((raw_content, _)) = read_raw_local_lyrics(audio_path) else {
-        return LocalLyricsState::Missing;
+        return LocalLyricsState {
+            quality: LocalLyricsQuality::Missing,
+            offset_checked: false,
+        };
     };
+    let (align_source, offset_checked) = parse_lrc_provenance(&raw_content);
     let lines = parse_lrc_text(&raw_content);
     if is_instrumental_only(&lines) {
-        return LocalLyricsState::Instrumental;
+        return LocalLyricsState {
+            quality: LocalLyricsQuality::Instrumental,
+            offset_checked: true,
+        };
     }
     if lines.is_empty() {
-        return LocalLyricsState::Granularity(SyncGranularity::Plain);
+        return LocalLyricsState {
+            quality: LocalLyricsQuality::Plain,
+            offset_checked: false,
+        };
     }
     let has_words = lines.iter().any(|l| !l.sub_units.is_empty());
-    LocalLyricsState::Granularity(if has_words {
-        SyncGranularity::Word
+    let quality = if has_words {
+        match align_source {
+            Some(AlignProvenance::AiFromPlain) => LocalLyricsQuality::AiWordFromPlain,
+            Some(AlignProvenance::AiFromSentence) => LocalLyricsQuality::AiWordFromSentence,
+            None => LocalLyricsQuality::HumanWord,
+        }
     } else {
-        SyncGranularity::Sentence
-    })
+        LocalLyricsQuality::Sentence
+    };
+    LocalLyricsState {
+        quality,
+        offset_checked,
+    }
 }
 
 pub fn should_attempt_upgrade(state: LocalLyricsState, prefer_synced: bool) -> bool {
-    match state {
-        LocalLyricsState::Missing => true,
-        LocalLyricsState::Instrumental => false,
-        LocalLyricsState::Granularity(g) => prefer_synced && g < SyncGranularity::Word,
+    match state.quality {
+        LocalLyricsQuality::Missing => true,
+        LocalLyricsQuality::Instrumental => false,
+        LocalLyricsQuality::Plain
+        | LocalLyricsQuality::Sentence
+        | LocalLyricsQuality::AiWordFromPlain
+        | LocalLyricsQuality::AiWordFromSentence => prefer_synced,
+        LocalLyricsQuality::HumanWord | LocalLyricsQuality::HumanSyllable => false,
     }
 }
 
 pub fn is_strict_upgrade(existing: LocalLyricsState, fetched: &TrackLyrics) -> bool {
-    match existing {
-        LocalLyricsState::Missing => true,
-        LocalLyricsState::Instrumental => false,
-        LocalLyricsState::Granularity(existing_g) => {
-            !fetched.is_instrumental && fetched.granularity > existing_g
+    match existing.quality {
+        LocalLyricsQuality::Missing => true,
+        LocalLyricsQuality::Instrumental => false,
+        existing_q => {
+            if fetched.is_instrumental {
+                return false;
+            }
+            let target_q = match fetched.granularity {
+                SyncGranularity::Plain => LocalLyricsQuality::Plain,
+                SyncGranularity::Sentence => LocalLyricsQuality::Sentence,
+                SyncGranularity::Word => match fetched.align_source {
+                    Some(AlignProvenance::AiFromPlain) => LocalLyricsQuality::AiWordFromPlain,
+                    Some(AlignProvenance::AiFromSentence) => LocalLyricsQuality::AiWordFromSentence,
+                    None => LocalLyricsQuality::HumanWord,
+                },
+                SyncGranularity::Syllable => LocalLyricsQuality::HumanSyllable,
+            };
+            target_q > existing_q
+                || (existing_q == LocalLyricsQuality::AiWordFromPlain
+                    && target_q == LocalLyricsQuality::Sentence)
         }
     }
 }
@@ -347,11 +442,15 @@ pub fn state_to_backfill_status(
     state: LocalLyricsState,
 ) -> Option<crate::streaming::cache::BackfillStatus> {
     use crate::streaming::cache::BackfillStatus;
-    match state {
-        LocalLyricsState::Missing => Some(BackfillStatus::NotFound),
-        LocalLyricsState::Granularity(SyncGranularity::Plain) => Some(BackfillStatus::Plain),
-        LocalLyricsState::Granularity(SyncGranularity::Sentence) => Some(BackfillStatus::Sentence),
-        _ => None,
+    match state.quality {
+        LocalLyricsQuality::Missing => Some(BackfillStatus::NotFound),
+        LocalLyricsQuality::Plain => Some(BackfillStatus::Plain),
+        LocalLyricsQuality::Sentence => Some(BackfillStatus::Sentence),
+        LocalLyricsQuality::AiWordFromPlain => Some(BackfillStatus::AiFromPlain),
+        LocalLyricsQuality::AiWordFromSentence => Some(BackfillStatus::AiFromSentence),
+        LocalLyricsQuality::Instrumental
+        | LocalLyricsQuality::HumanWord
+        | LocalLyricsQuality::HumanSyllable => None,
     }
 }
 
@@ -362,6 +461,7 @@ pub fn load_lyrics_for_track(
 ) -> Option<TrackLyrics> {
     let stem = audio_path.file_stem()?.to_string_lossy();
     let (raw_content, source) = read_raw_local_lyrics(audio_path)?;
+    let (align_source, offset_checked) = parse_lrc_provenance(&raw_content);
 
     let mut lines = parse_lrc_text(&raw_content);
     if lines.is_empty() || is_instrumental_only(&lines) {
@@ -385,7 +485,84 @@ pub fn load_lyrics_for_track(
         plain_text: String::new(),
         source: source.to_string(),
         offset_ms: 0,
+        align_source,
+        offset_checked,
     })
+}
+
+/// Loads local Plain or synced lyrics for local alignment / offset calibration catch-up.
+pub fn load_local_lyrics_for_alignment(
+    audio_path: &std::path::Path,
+    duration_ms: Option<u64>,
+) -> Option<(TrackLyrics, LocalLyricsState)> {
+    let stem = audio_path.file_stem()?.to_string_lossy();
+    let (raw_content, source) = read_raw_local_lyrics(audio_path)?;
+    let state = inspect_local_lyrics_state(audio_path);
+    if matches!(
+        state.quality,
+        LocalLyricsQuality::Missing | LocalLyricsQuality::Instrumental
+    ) {
+        return None;
+    }
+
+    let (align_source, offset_checked) = parse_lrc_provenance(&raw_content);
+    let mut lines = parse_lrc_text(&raw_content);
+    if lines.is_empty() {
+        let plain_lines: Vec<String> = raw_content
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                !l.is_empty()
+                    && !(l.starts_with('[') && l.ends_with(']') && l.contains(':'))
+            })
+            .map(ToString::to_string)
+            .collect();
+        if plain_lines.is_empty() {
+            return None;
+        }
+        return Some((
+            TrackLyrics {
+                artist: String::new(),
+                title: stem.to_string(),
+                granularity: SyncGranularity::Plain,
+                is_instrumental: false,
+                lines: Vec::new(),
+                plain_text: plain_lines.join("\n"),
+                source: source.to_string(),
+                offset_ms: 0,
+                align_source,
+                offset_checked,
+            },
+            state,
+        ));
+    }
+
+    finalize_line_timings(&mut lines, duration_ms);
+    let has_words = lines.iter().any(|l| !l.sub_units.is_empty());
+    let plain_text = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((
+        TrackLyrics {
+            artist: String::new(),
+            title: stem.to_string(),
+            granularity: if has_words {
+                SyncGranularity::Word
+            } else {
+                SyncGranularity::Sentence
+            },
+            is_instrumental: false,
+            lines,
+            plain_text,
+            source: source.to_string(),
+            offset_ms: 0,
+            align_source,
+            offset_checked,
+        },
+        state,
+    ))
 }
 
 // ============================================================================
@@ -465,6 +642,8 @@ fn lrclib_record_to_track_lyrics(
             plain_text: "♪ Instrumental ♪".to_string(),
             source: "lrclib".to_string(),
             offset_ms: 0,
+            align_source: None,
+            offset_checked: false,
         });
     }
 
@@ -486,6 +665,8 @@ fn lrclib_record_to_track_lyrics(
             plain_text: record.plain_lyrics.unwrap_or_default(),
             source: "lrclib".to_string(),
             offset_ms: 0,
+            align_source: None,
+            offset_checked: false,
         });
     }
 
@@ -500,6 +681,8 @@ fn lrclib_record_to_track_lyrics(
                 plain_text: plain,
                 source: "lrclib".to_string(),
                 offset_ms: 0,
+                align_source: None,
+                offset_checked: false,
             });
         }
     }
@@ -607,6 +790,8 @@ fn lrcmux_response_to_track_lyrics(
                     plain_text: plain_accum.trim().to_string(),
                     source: "lrcmux".to_string(),
                     offset_ms: 0,
+                    align_source: None,
+                    offset_checked: false,
                 });
             }
         } else {
@@ -626,6 +811,8 @@ fn lrcmux_response_to_track_lyrics(
                     plain_text,
                     source: "lrcmux".to_string(),
                     offset_ms: 0,
+                    align_source: None,
+                    offset_checked: false,
                 });
             }
         }
@@ -641,6 +828,8 @@ fn lrcmux_response_to_track_lyrics(
             plain_text: plain.trim().to_string(),
             source: "lrcmux".to_string(),
             offset_ms: 0,
+            align_source: None,
+            offset_checked: false,
         });
     }
 
@@ -1154,6 +1343,8 @@ fn fetch_youtube_captions_or_description(
                 plain_text,
                 source: "youtube_captions".to_string(),
                 offset_ms: 0,
+                align_source: None,
+                offset_checked: false,
             });
         }
     }
@@ -1171,6 +1362,8 @@ fn fetch_youtube_captions_or_description(
             plain_text: plain,
             source: "youtube_description".to_string(),
             offset_ms: 0,
+            align_source: None,
+            offset_checked: false,
         });
     }
 
@@ -1448,6 +1641,8 @@ fn fetch_genius_lyrics(
         plain_text,
         source: "genius".to_string(),
         offset_ms: 0,
+        align_source: None,
+        offset_checked: false,
     })
 }
 
@@ -1572,6 +1767,8 @@ mod tests {
             plain_text: "Instrumental".to_string(),
             source: "lrclib".to_string(),
             offset_ms: 0,
+            align_source: None,
+            offset_checked: false,
         };
 
         assert_eq!(lyrics.to_elrc_string(), "[00:00.00] ♪ Instrumental ♪\n");
@@ -1601,6 +1798,8 @@ mod tests {
             plain_text: "Look at the stars\nLook how they shine for you".to_string(),
             source: "lrclib".to_string(),
             offset_ms: 0,
+            align_source: None,
+            offset_checked: false,
         };
 
         let elrc = lyrics.to_elrc_string();
@@ -1645,6 +1844,8 @@ mod tests {
             plain_text: "Look at the stars".to_string(),
             source: "lrcmux".to_string(),
             offset_ms: 0,
+            align_source: None,
+            offset_checked: false,
         };
 
         let elrc = lyrics.to_elrc_string();
@@ -1780,22 +1981,22 @@ mod tests {
 
         let missing = root.join("Missing.mp3");
         std::fs::write(&missing, b"").unwrap();
-        assert_eq!(inspect_local_lyrics_state(&missing), LocalLyricsState::Missing);
+        assert_eq!(inspect_local_lyrics_state(&missing).quality, LocalLyricsQuality::Missing);
 
         let plain = root.join("Plain.mp3");
         std::fs::write(&plain, b"").unwrap();
         std::fs::write(lyrics_dir.join("Plain.lrc"), "Line one\nLine two\n").unwrap();
         assert_eq!(
-            inspect_local_lyrics_state(&plain),
-            LocalLyricsState::Granularity(SyncGranularity::Plain)
+            inspect_local_lyrics_state(&plain).quality,
+            LocalLyricsQuality::Plain
         );
 
         let sentence = root.join("Sentence.mp3");
         std::fs::write(&sentence, b"").unwrap();
         std::fs::write(lyrics_dir.join("Sentence.lrc"), "[00:05.00] Line one\n").unwrap();
         assert_eq!(
-            inspect_local_lyrics_state(&sentence),
-            LocalLyricsState::Granularity(SyncGranularity::Sentence)
+            inspect_local_lyrics_state(&sentence).quality,
+            LocalLyricsQuality::Sentence
         );
 
         let word = root.join("Word.mp3");
@@ -1806,39 +2007,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            inspect_local_lyrics_state(&word),
-            LocalLyricsState::Granularity(SyncGranularity::Word)
+            inspect_local_lyrics_state(&word).quality,
+            LocalLyricsQuality::HumanWord
         );
 
         let inst = root.join("Inst.mp3");
         std::fs::write(&inst, b"").unwrap();
         std::fs::write(lyrics_dir.join("Inst.lrc"), "[00:00.00] ♪ Instrumental ♪\n").unwrap();
-        assert_eq!(inspect_local_lyrics_state(&inst), LocalLyricsState::Instrumental);
+        assert_eq!(inspect_local_lyrics_state(&inst).quality, LocalLyricsQuality::Instrumental);
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn test_strict_upgrade_and_attempt_policy() {
-        assert!(should_attempt_upgrade(LocalLyricsState::Missing, true));
-        assert!(should_attempt_upgrade(LocalLyricsState::Missing, false));
-        assert!(should_attempt_upgrade(
-            LocalLyricsState::Granularity(SyncGranularity::Plain),
-            true
-        ));
-        assert!(!should_attempt_upgrade(
-            LocalLyricsState::Granularity(SyncGranularity::Plain),
-            false
-        ));
-        assert!(should_attempt_upgrade(
-            LocalLyricsState::Granularity(SyncGranularity::Sentence),
-            true
-        ));
-        assert!(!should_attempt_upgrade(
-            LocalLyricsState::Granularity(SyncGranularity::Word),
-            true
-        ));
-        assert!(!should_attempt_upgrade(LocalLyricsState::Instrumental, true));
+        let s = |q| LocalLyricsState { quality: q, offset_checked: false };
+        assert!(should_attempt_upgrade(s(LocalLyricsQuality::Missing), true));
+        assert!(should_attempt_upgrade(s(LocalLyricsQuality::Missing), false));
+        assert!(should_attempt_upgrade(s(LocalLyricsQuality::Plain), true));
+        assert!(!should_attempt_upgrade(s(LocalLyricsQuality::Plain), false));
+        assert!(should_attempt_upgrade(s(LocalLyricsQuality::Sentence), true));
+        assert!(should_attempt_upgrade(s(LocalLyricsQuality::AiWordFromPlain), true));
+        assert!(should_attempt_upgrade(s(LocalLyricsQuality::AiWordFromSentence), true));
+        assert!(!should_attempt_upgrade(s(LocalLyricsQuality::HumanWord), true));
+        assert!(!should_attempt_upgrade(s(LocalLyricsQuality::Instrumental), true));
 
         let mk = |granularity, is_instrumental| TrackLyrics {
             artist: "A".to_string(),
@@ -1849,6 +2041,8 @@ mod tests {
             plain_text: "txt".to_string(),
             source: "test".to_string(),
             offset_ms: 0,
+            align_source: None,
+            offset_checked: false,
         };
 
         let plain = mk(SyncGranularity::Plain, false);
@@ -1856,33 +2050,97 @@ mod tests {
         let word = mk(SyncGranularity::Word, false);
         let inst = mk(SyncGranularity::Sentence, true);
 
-        assert!(is_strict_upgrade(LocalLyricsState::Missing, &plain));
-        assert!(is_strict_upgrade(LocalLyricsState::Missing, &inst));
-        assert!(!is_strict_upgrade(
-            LocalLyricsState::Granularity(SyncGranularity::Plain),
-            &plain
-        ));
-        assert!(is_strict_upgrade(
-            LocalLyricsState::Granularity(SyncGranularity::Plain),
-            &sentence
-        ));
-        assert!(!is_strict_upgrade(
-            LocalLyricsState::Granularity(SyncGranularity::Sentence),
-            &plain
-        ));
-        assert!(!is_strict_upgrade(
-            LocalLyricsState::Granularity(SyncGranularity::Sentence),
-            &sentence
-        ));
-        assert!(!is_strict_upgrade(
-            LocalLyricsState::Granularity(SyncGranularity::Sentence),
-            &inst
-        ));
-        assert!(is_strict_upgrade(
-            LocalLyricsState::Granularity(SyncGranularity::Sentence),
-            &word
-        ));
-        assert!(!is_strict_upgrade(LocalLyricsState::Instrumental, &word));
+        assert!(is_strict_upgrade(s(LocalLyricsQuality::Missing), &plain));
+        assert!(is_strict_upgrade(s(LocalLyricsQuality::Missing), &inst));
+        assert!(!is_strict_upgrade(s(LocalLyricsQuality::Plain), &plain));
+        assert!(is_strict_upgrade(s(LocalLyricsQuality::Plain), &sentence));
+        assert!(!is_strict_upgrade(s(LocalLyricsQuality::Sentence), &plain));
+        assert!(!is_strict_upgrade(s(LocalLyricsQuality::Sentence), &sentence));
+        assert!(!is_strict_upgrade(s(LocalLyricsQuality::Sentence), &inst));
+        assert!(is_strict_upgrade(s(LocalLyricsQuality::Sentence), &word));
+        assert!(!is_strict_upgrade(s(LocalLyricsQuality::Instrumental), &word));
+    }
+
+    #[test]
+    fn test_provenance_headers_canonical_shift_and_ai_upgrade_ladder() {
+        let mut plain_ai = TrackLyrics {
+            artist: "A".into(),
+            title: "T".into(),
+            granularity: SyncGranularity::Word,
+            is_instrumental: false,
+            lines: vec![LyricLine {
+                text: "Hello world".into(),
+                start_ms: 1000,
+                end_ms: 2000,
+                sub_units: vec![
+                    TimedUnit { text: "Hello".into(), start_ms: 1000, end_ms: 1400 },
+                    TimedUnit { text: "world".into(), start_ms: 1500, end_ms: 2000 },
+                ],
+            }],
+            plain_text: "Hello world".into(),
+            source: "local_ai".into(),
+            offset_ms: 0,
+            align_source: Some(AlignProvenance::AiFromPlain),
+            offset_checked: true,
+        };
+        let encoded = plain_ai.to_elrc_string();
+        assert!(encoded.contains("[x-align-source:ai_plain]"));
+        assert!(encoded.contains("[x-align-offset:checked]"));
+        let (src, checked) = parse_lrc_provenance(&encoded);
+        assert_eq!(src, Some(AlignProvenance::AiFromPlain));
+        assert!(checked);
+
+        apply_canonical_shift(&mut plain_ai, 14_000);
+        assert_eq!(plain_ai.offset_ms, 0);
+        assert_eq!(plain_ai.lines[0].start_ms, 15_000);
+        assert_eq!(plain_ai.lines[0].sub_units[1].start_ms, 15_500);
+
+        // Sentence upgrades AiWordFromPlain, does not downgrade AiWordFromSentence
+        let root = std::env::temp_dir().join(format!("retro_test_ai_ladder_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lyr_dir = root.join("lyrics");
+        std::fs::create_dir_all(&lyr_dir).unwrap();
+        let mp3 = root.join("Track.mp3");
+        std::fs::write(&mp3, b"").unwrap();
+        std::fs::write(lyr_dir.join("Track.lrc"), encoded).unwrap();
+
+        let state_plain_ai = inspect_local_lyrics_state(&mp3);
+        assert_eq!(state_plain_ai.quality, LocalLyricsQuality::AiWordFromPlain);
+        assert!(state_plain_ai.offset_checked);
+
+        let sentence_fetched = TrackLyrics {
+            granularity: SyncGranularity::Sentence,
+            align_source: None,
+            offset_checked: false,
+            ..plain_ai.clone()
+        };
+        assert!(is_strict_upgrade(state_plain_ai, &sentence_fetched));
+
+        let sent_ai = TrackLyrics {
+            align_source: Some(AlignProvenance::AiFromSentence),
+            ..plain_ai.clone()
+        };
+        std::fs::write(lyr_dir.join("Track.lrc"), sent_ai.to_elrc_string()).unwrap();
+        let state_sent_ai = inspect_local_lyrics_state(&mp3);
+        assert_eq!(state_sent_ai.quality, LocalLyricsQuality::AiWordFromSentence);
+        assert!(!is_strict_upgrade(state_sent_ai, &sentence_fetched));
+
+        let human_word = TrackLyrics {
+            align_source: None,
+            ..plain_ai
+        };
+        assert!(is_strict_upgrade(state_sent_ai, &human_word));
+
+        let plain_mp3 = root.join("PlainTrack.mp3");
+        std::fs::write(&plain_mp3, b"").unwrap();
+        std::fs::write(lyr_dir.join("PlainTrack.lrc"), "Line 1\nLine 2\n").unwrap();
+        let (loaded_plain, loaded_state) =
+            load_local_lyrics_for_alignment(&plain_mp3, None).unwrap();
+        assert_eq!(loaded_state.quality, LocalLyricsQuality::Plain);
+        assert_eq!(loaded_plain.granularity, SyncGranularity::Plain);
+        assert!(loaded_plain.plain_text.contains("Line 1"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1945,6 +2203,8 @@ mod tests {
             plain_text: "txt".to_string(),
             source: "test".to_string(),
             offset_ms: 0,
+            align_source: None,
+            offset_checked: false,
         };
         let mut best: Option<TrackLyrics> = None;
         consider_candidate(&mut best, mk(SyncGranularity::Plain, false));
