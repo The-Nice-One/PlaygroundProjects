@@ -11,7 +11,7 @@ use crate::{PlayerSession, logger};
 use crate::{configuration, configuration::*};
 use kira::Tween;
 use kira::sound::PlaybackState;
-use kira::sound::static_sound::StaticSoundHandle;
+use crate::playback::PlaybackHandle;
 use log::warn;
 use retro_engine::components::*;
 
@@ -91,7 +91,7 @@ pub fn handle_header_controls(header: &mut Grid, control_panel: &mut Text, runni
 pub fn handle_audio_controls(
     audio_controls: &Grid,
     player: &mut PlayerSession,
-    sound: &mut Option<StaticSoundHandle>,
+    sound: &mut Option<PlaybackHandle>,
     song_list: &mut Grid,
     control_panel: &mut Text,
     is_navigating_previous: &mut bool,
@@ -435,7 +435,8 @@ pub fn handle_streaming_controls(
                 } else {
                     PathBuf::from(&config.streaming.download_directory)
                 };
-                let ytdlp_path = config.streaming.ytdlp_path.clone();
+                let download_options =
+                    crate::streaming::DownloadOptions::from_streaming(&config.streaming);
                 let lyrics_config = config.lyrics.clone();
                 drop(config);
 
@@ -456,7 +457,7 @@ pub fn handle_streaming_controls(
                 streaming.start_download(
                     track,
                     download_dir,
-                    ytdlp_path,
+                    download_options,
                     lyrics_config,
                     crate::streaming::session::DownloadOrigin::Manual {
                         playlist_dir,
@@ -475,7 +476,7 @@ pub fn handle_playlist_controls(
     recommendations: &mut Grid,
     player: &mut PlayerSession,
     song_list: &mut Grid,
-    sound: &mut Option<StaticSoundHandle>,
+    sound: &mut Option<PlaybackHandle>,
     control_panel: &mut Text,
 ) {
     if playlist_dropdown.get_state().unwrap_or(State::Disabled) == State::Hovered {
@@ -502,6 +503,9 @@ pub fn handle_playlist_controls(
         current_sound.stop(Tween::default());
     }
 
+    player.set_preferred_extension(Some(
+        configuration!().streaming.download_format.extension(),
+    ));
     player.load_playlist(&path);
     streaming.invalidate_and_clear_for_playlist_switch();
     streaming_coordinator.reset();

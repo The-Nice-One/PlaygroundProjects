@@ -3,11 +3,7 @@ use discord_presence::{
     Client,
     models::{Activity, ActivityButton, ActivityType},
 };
-use lofty::{
-    file::TaggedFileExt,
-    probe::Probe,
-    tag::{ItemKey, ItemValue},
-};
+use lofty::probe::Probe;
 use std::{
     sync::{Arc, Mutex},
     thread::{JoinHandle, spawn},
@@ -73,30 +69,22 @@ pub fn build_activity(player: &PlayerSession) -> Activity {
 
     // Limit to max 50 items so we don't exceed YouTube URL string caps
     for (_song_title, file_path) in player.songs.iter().take(50) {
-        if let Ok(tagged_file) = Probe::open(file_path).and_then(|p| p.read()) {
-            if let Some(tag) = tagged_file
-                .primary_tag()
-                .or_else(|| tagged_file.first_tag())
-            {
-                if let Some(url_item) = tag.get(&ItemKey::AudioSourceUrl) {
-                    let url_str = match url_item.value() {
-                        ItemValue::Locator(s) => s.as_str(),
-                        ItemValue::Text(s) => s.as_str(),
-                        _ => "",
-                    };
-
-                    // Parse video ID from common YouTube links
-                    if let Some(idx) = url_str.find("v=") {
-                        let id = url_str[idx + 2..].split('&').next().unwrap_or("");
-                        if !id.is_empty() {
-                            video_ids.push(id.to_string());
-                        }
-                    } else if let Some(idx) = url_str.find("youtu.be/") {
-                        let id = url_str[idx + 9..].split('?').next().unwrap_or("");
-                        if !id.is_empty() {
-                            video_ids.push(id.to_string());
-                        }
-                    }
+        if let Ok(tagged_file) = Probe::open(file_path).and_then(|p| p.read())
+            && let Some(url_str) = crate::streaming::ytdlp::read_audio_source_url(
+                std::path::Path::new(file_path),
+                &tagged_file,
+            )
+        {
+            // Parse video ID from common YouTube links
+            if let Some(idx) = url_str.find("v=") {
+                let id = url_str[idx + 2..].split('&').next().unwrap_or("");
+                if !id.is_empty() {
+                    video_ids.push(id.to_string());
+                }
+            } else if let Some(idx) = url_str.find("youtu.be/") {
+                let id = url_str[idx + 9..].split('?').next().unwrap_or("");
+                if !id.is_empty() {
+                    video_ids.push(id.to_string());
                 }
             }
         }
@@ -124,4 +112,44 @@ pub fn build_activity(player: &PlayerSession) -> Activity {
     }
 
     activity
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_activity_extracts_youtube_id_from_mp4() {
+        let root = std::env::temp_dir().join(format!(
+            "retro_test_presence_mp4_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mp4 = root.join("Duumu - Forward.mp4");
+        crate::playback::write_minimal_mp4(&mp4).unwrap();
+        crate::streaming::ytdlp::tag_file(
+            &mp4,
+            &["Duumu".to_string()],
+            "Forward",
+            Some("Forward EP"),
+            "https://www.youtube.com/watch?v=Ba_n0eHnNDc",
+            None,
+        )
+        .unwrap();
+
+        let mut player = PlayerSession::default();
+        player
+            .songs
+            .insert("Duumu - Forward".to_string(), mp4.to_string_lossy().to_string());
+
+        let activity = build_activity(&player);
+        assert!(activity
+            .buttons
+            .iter()
+            .any(|b| b.url.as_deref() == Some("https://www.youtube.com/watch_videos?video_ids=Ba_n0eHnNDc")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

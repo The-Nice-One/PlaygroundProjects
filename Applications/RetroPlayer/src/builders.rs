@@ -4,7 +4,7 @@ use crate::components::PlaylistDropdown;
 use crate::components::SearchBox;
 use crate::components::VolumeBar;
 use crate::theme;
-use kira::sound::static_sound::StaticSoundHandle;
+use crate::playback::PlaybackHandle;
 use retro_engine::Stylize;
 use retro_engine::components::*;
 use retro_engine::core::Terminal;
@@ -335,7 +335,7 @@ pub fn update_control_view(
     volume_bar: &VolumeBar,
     playlist_dropdown: &PlaylistDropdown,
     terminal: &Terminal,
-    sound: &Option<StaticSoundHandle>,
+    sound: &Option<PlaybackHandle>,
 ) -> String {
     let left_space = calculate_left_space(song_list, playlist_dropdown, terminal);
 

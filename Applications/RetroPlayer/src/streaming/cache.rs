@@ -40,16 +40,12 @@ impl DownloadCache {
         if let Ok(read_dir) = fs::read_dir(recommendations_dir) {
             for entry in read_dir.flatten() {
                 let path = entry.path();
-                if path.is_file() {
-                    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                        if ext.eq_ignore_ascii_case("mp3") {
-                            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                                if !name.starts_with('.') {
-                                    on_disk_files.push(name.to_string());
-                                }
-                            }
-                        }
-                    }
+                if path.is_file()
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && !name.starts_with('.')
+                    && crate::player::is_allowed_audio_file(name)
+                {
+                    on_disk_files.push(name.to_string());
                 }
             }
         }
@@ -397,5 +393,40 @@ mod tests {
         let decoded: LyricsBackfillCache = serde_json::from_str(&raw).unwrap();
         assert_eq!(decoded.entries["a.mp3"].status, BackfillStatus::AiFromPlain);
         assert_eq!(decoded.entries["b.mp3"].status, BackfillStatus::AiFromSentence);
+    }
+
+    #[test]
+    fn test_reconcile_and_prune_tracks_mp4_and_lrc() {
+        let temp_root =
+            std::env::temp_dir().join(format!("retro_test_prune_mp4_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_root);
+        let rec_dir = temp_root.join("recommendations");
+        let lyrics_dir = temp_root.join("lyrics");
+        fs::create_dir_all(&rec_dir).unwrap();
+        fs::create_dir_all(&lyrics_dir).unwrap();
+
+        fs::write(rec_dir.join(".hidden.mp4"), b"hidden").unwrap();
+        for i in 1..=3 {
+            let media_name = format!("video_{}.mp4", i);
+            let lyrics_name = format!("video_{}.lrc", i);
+            fs::write(rec_dir.join(&media_name), b"mp4").unwrap();
+            fs::write(lyrics_dir.join(&lyrics_name), b"lrc").unwrap();
+            record_download(&rec_dir, &media_name).unwrap();
+        }
+
+        let cache = DownloadCache::load(&rec_dir);
+        assert!(cache.entries.iter().all(|e| !e.filename.starts_with('.')));
+        assert!(cache.entries.iter().any(|e| e.filename == "video_1.mp4"));
+
+        let pruned = prune_cache(&temp_root, 1, &[]).unwrap();
+        assert_eq!(pruned, vec!["video_1.mp4", "video_2.mp4"]);
+        assert!(!rec_dir.join("video_1.mp4").exists());
+        assert!(!lyrics_dir.join("video_1.lrc").exists());
+        assert!(!rec_dir.join("video_2.mp4").exists());
+        assert!(!lyrics_dir.join("video_2.lrc").exists());
+        assert!(rec_dir.join("video_3.mp4").exists());
+        assert!(lyrics_dir.join("video_3.lrc").exists());
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

@@ -38,6 +38,49 @@ pub enum RefreshMode {
     PoolOnly,
 }
 
+#[derive(Clone, Debug)]
+pub struct DownloadOptions {
+    pub ytdlp_path: String,
+    pub ffmpeg_path: String,
+    pub download_format: crate::configuration::DownloadFormat,
+    pub mp4: crate::configuration::Mp4Config,
+}
+
+impl DownloadOptions {
+    pub fn from_streaming(cfg: &crate::configuration::StreamingConfig) -> Self {
+        Self {
+            ytdlp_path: cfg.ytdlp_path.clone(),
+            ffmpeg_path: cfg.ffmpeg_path.clone(),
+            download_format: cfg.download_format,
+            mp4: cfg.mp4.clone(),
+        }
+    }
+}
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn move_staged_file(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(src, dst)?;
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DownloadOrigin {
     Manual {
@@ -65,6 +108,7 @@ pub enum StreamingEvent {
     SearchResultsReady(String, Vec<RecommendedTrack>),
     SearchResultsFailed(String, String),
     DownloadStarted(String),
+    DownloadStatus(String, String),
     DownloadComplete {
         in_flight_key: String,
         song_key: String,
@@ -299,7 +343,7 @@ impl StreamingSession {
         &mut self,
         track: RecommendedTrack,
         download_dir: PathBuf,
-        ytdlp_path: String,
+        options: DownloadOptions,
         lyrics_config: crate::configuration::LyricsConfig,
         origin: DownloadOrigin,
     ) {
@@ -315,10 +359,11 @@ impl StreamingSession {
             let _ = tx.send(StreamingEvent::DownloadStarted(in_flight_key.clone()));
 
             let result = (|| -> anyhow::Result<(String, PathBuf)> {
+                let ext = options.download_format.extension();
                 let initial_song_key = sanitize_filename(&track.song_name());
-                let initial_output_path = download_dir.join(format!("{}.mp3", initial_song_key));
+                let initial_output_path = download_dir.join(format!("{}.{}", initial_song_key, ext));
                 if initial_output_path.exists() {
-                    log::debug!("Reusing cached audio file: {:?}", initial_output_path);
+                    log::debug!("Reusing cached media file: {:?}", initial_output_path);
                     return Ok((initial_song_key, initial_output_path));
                 }
 
@@ -326,7 +371,7 @@ impl StreamingSession {
                     id.clone()
                 } else {
                     let query = ytdlp::search_query(&track);
-                    let candidates = ytdlp::search(&ytdlp_path, &query, SEARCH_RESULT_COUNT)?;
+                    let candidates = ytdlp::search(&options.ytdlp_path, &query, SEARCH_RESULT_COUNT)?;
                     let artist_string = track.artists.join(", ");
                     let best = ytdlp::pick_best(&candidates, &artist_string, &track.title)
                         .ok_or_else(|| {
@@ -366,13 +411,60 @@ impl StreamingSession {
                 };
                 let song_key = sanitize_filename(&final_song_name);
 
-                let output_path = download_dir.join(format!("{}.mp3", song_key));
+                let output_path = download_dir.join(format!("{}.{}", song_key, ext));
                 if output_path.exists() {
-                    log::debug!("Reusing cached audio file: {:?}", output_path);
+                    log::debug!("Reusing cached media file: {:?}", output_path);
                     return Ok((song_key, output_path));
                 }
 
-                ytdlp::download(&ytdlp_path, &video_id, &output_path)?;
+                let staging_id = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+                let staging_dir = download_dir.join(format!(
+                    ".retro_dl_{}_{}",
+                    std::process::id(),
+                    staging_id
+                ));
+                std::fs::create_dir_all(&staging_dir)?;
+                let _staging_guard = StagingDirGuard(staging_dir.clone());
+                let staged_media = staging_dir.join(format!("media.{}", ext));
+
+                ytdlp::download_media(
+                    &options.ytdlp_path,
+                    &options.ffmpeg_path,
+                    options.download_format,
+                    &options.mp4,
+                    &video_id,
+                    &staged_media,
+                )?;
+
+                if options.download_format == crate::configuration::DownloadFormat::Mp4 {
+                    let audio_supported =
+                        crate::playback::is_symphonia_audio_supported(&staged_media);
+                    let profile = options.mp4.resolve_profile();
+                    let staged_processed = staging_dir.join("processed.mp4");
+                    if ytdlp::build_ffmpeg_mp4_args(
+                        &staged_media,
+                        &staged_processed,
+                        &profile,
+                        audio_supported,
+                    )
+                    .is_some()
+                    {
+                        let _ = tx.send(StreamingEvent::DownloadStatus(
+                            in_flight_key.clone(),
+                            format!("Processing MP4: {}", song_key),
+                        ));
+                        if ytdlp::process_mp4_with_ffmpeg(
+                            &options.ffmpeg_path,
+                            &staged_media,
+                            &staged_processed,
+                            &options.mp4,
+                            audio_supported,
+                        )? {
+                            // Keep staged_media path aligned with the sibling .jpg thumbnail.
+                            move_staged_file(&staged_processed, &staged_media)?;
+                        }
+                    }
+                }
 
                 let url = if video_id.starts_with("http://") || video_id.starts_with("https://") {
                     video_id
@@ -382,7 +474,8 @@ impl StreamingSession {
 
                 // Fetch lyrics if enabled
                 let mut lyrics_str: Option<String> = None;
-                let duration_secs = ytdlp::read_track_metadata(&output_path).duration_secs;
+                let mut pending_lrc_save: Option<String> = None;
+                let duration_secs = ytdlp::read_track_metadata(&staged_media).duration_secs;
                 if lyrics_config.enabled {
                     let query = super::lyrics::LyricsQuery {
                         artists: &final_artists,
@@ -390,7 +483,7 @@ impl StreamingSession {
                         album: album.as_deref(),
                         duration_secs,
                         video_url_or_id: Some(&url),
-                        ytdlp_path: Some(&ytdlp_path),
+                        ytdlp_path: Some(&options.ytdlp_path),
                         apple_developer_token: lyrics_config.apple_developer_token.as_deref(),
                         genius_access_token: lyrics_config.genius_access_token.as_deref(),
                     };
@@ -401,7 +494,7 @@ impl StreamingSession {
                             && let Some(ref mdir) = models_dir
                         {
                             let outcome = super::align_adapter::enhance_lyrics_with_alignment(
-                                &output_path,
+                                &staged_media,
                                 &mut track_lyrics,
                                 &lyrics_config.alignment,
                                 mdir,
@@ -412,14 +505,14 @@ impl StreamingSession {
                             {
                                 log::warn!(
                                     "Download lyrics alignment skipped for {:?}: {}",
-                                    output_path,
+                                    staged_media,
                                     err
                                 );
                             }
                         }
                         let content = serialize_track_lyrics(&track_lyrics, lyrics_config.prefer_synced);
                         if lyrics_config.save_lrc_file {
-                            let _ = ytdlp::save_lrc_file(&output_path, &content);
+                            pending_lrc_save = Some(content.clone());
                         }
                         if lyrics_config.embed_in_audio {
                             lyrics_str = Some(content);
@@ -428,13 +521,17 @@ impl StreamingSession {
                 }
 
                 ytdlp::tag_file(
-                    &output_path,
+                    &staged_media,
                     &final_artists,
                     &final_title,
                     album.as_deref(),
                     &url,
                     lyrics_str.as_deref(),
                 )?;
+                move_staged_file(&staged_media, &output_path)?;
+                if let Some(content) = pending_lrc_save {
+                    let _ = ytdlp::save_lrc_file(&output_path, &content);
+                }
                 Ok((song_key, output_path))
             })();
 
@@ -821,6 +918,9 @@ impl StreamingSession {
                 StreamingEvent::DownloadStarted(key) => {
                     events.push(StreamingEvent::DownloadStarted(key));
                 }
+                StreamingEvent::DownloadStatus(key, status) => {
+                    events.push(StreamingEvent::DownloadStatus(key, status));
+                }
                 StreamingEvent::LyricsBackfillStarted { generation, total } => {
                     if generation == self.backfill_generation() {
                         events.push(StreamingEvent::LyricsBackfillStarted { generation, total });
@@ -889,10 +989,16 @@ mod tests {
 
         let mut session = StreamingSession::new();
         let lyrics_config = crate::configuration::LyricsConfig::default();
+        let options = DownloadOptions {
+            ytdlp_path: "nonexistent-ytdlp".to_string(),
+            ffmpeg_path: "nonexistent-ffmpeg".to_string(),
+            download_format: crate::configuration::DownloadFormat::Mp3,
+            mp4: Default::default(),
+        };
         session.start_download(
             track,
             temp_dir.clone(),
-            "nonexistent-ytdlp".to_string(),
+            options,
             lyrics_config,
             DownloadOrigin::Streaming {
                 playlist_dir: temp_dir.clone(),
@@ -917,6 +1023,91 @@ mod tests {
         let _ = std::fs::remove_file(&cached_file);
         let _ = std::fs::remove_dir_all(&temp_dir);
         panic!("Timed out waiting for cached DownloadComplete event");
+    }
+
+    #[test]
+    fn test_cached_mp4_reuse_ignores_other_format_mp3() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("retro_test_cache_mp4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // Use empty artists so the non-cache miss reaches ytdlp::download_media offline
+        // without hitting MusicBrainz over HTTPS.
+        let track = RecommendedTrack {
+            artists: Vec::new(),
+            title: "Cached MP4 Track".to_string(),
+            source_artist: "Seed Artist".to_string(),
+            recording_mbid: None,
+            video_id: Some("cached_id_123".to_string()),
+        };
+        let song_key = sanitize_filename(&track.song_name());
+        // Only .mp3 exists while DownloadFormat::Mp4 is configured -> must NOT reuse .mp3.
+        let mp3_file = temp_dir.join(format!("{}.mp3", song_key));
+        let mp4_file = temp_dir.join(format!("{}.mp4", song_key));
+        std::fs::write(&mp3_file, b"mp3").unwrap();
+
+        let mut session = StreamingSession::new();
+        let options = DownloadOptions {
+            ytdlp_path: "nonexistent-ytdlp".to_string(),
+            ffmpeg_path: "nonexistent-ffmpeg".to_string(),
+            download_format: crate::configuration::DownloadFormat::Mp4,
+            mp4: Default::default(),
+        };
+        session.start_download(
+            track.clone(),
+            temp_dir.clone(),
+            options.clone(),
+            crate::configuration::LyricsConfig::default(),
+            DownloadOrigin::Streaming {
+                playlist_dir: temp_dir.clone(),
+            },
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw_failure = false;
+        while std::time::Instant::now() < deadline {
+            for ev in session.poll() {
+                if matches!(ev, StreamingEvent::DownloadFailed(_, _)) {
+                    saw_failure = true;
+                }
+            }
+            if saw_failure {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(saw_failure);
+
+        // Now write .mp4 -> DownloadFormat::Mp4 reuses the cached .mp4.
+        std::fs::write(&mp4_file, b"mp4").unwrap();
+        session.start_download(
+            track,
+            temp_dir.clone(),
+            options,
+            crate::configuration::LyricsConfig::default(),
+            DownloadOrigin::Streaming {
+                playlist_dir: temp_dir.clone(),
+            },
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw_mp4_complete = false;
+        while std::time::Instant::now() < deadline {
+            for ev in session.poll() {
+                if let StreamingEvent::DownloadComplete { path, .. } = ev {
+                    assert_eq!(path, mp4_file);
+                    saw_mp4_complete = true;
+                }
+            }
+            if saw_mp4_complete {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(saw_mp4_complete);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

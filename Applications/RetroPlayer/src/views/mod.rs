@@ -1,7 +1,7 @@
 use crate::PlayerSession;
 use crate::components::{LogDisplay, PlaylistDropdown, SearchBox, VolumeBar};
 use crate::streaming::StreamingSession;
-use kira::sound::static_sound::StaticSoundHandle;
+use crate::playback::PlaybackHandle;
 use retro_engine::components::*;
 use retro_engine::core::Terminal;
 use retro_engine::feeders::GridFeeder;
@@ -28,7 +28,7 @@ pub struct ViewState<'a> {
     pub player_bar: &'a mut ProgressBar,
     pub audio_controls: &'a mut Grid,
     pub volume_bar: &'a mut VolumeBar,
-    pub sound: &'a mut Option<StaticSoundHandle>,
+    pub sound: &'a mut Option<PlaybackHandle>,
     pub player: &'a mut PlayerSession,
     pub is_navigating_previous: &'a mut bool,
 

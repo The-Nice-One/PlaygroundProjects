@@ -22,4 +22,4 @@ pub use lyrics::{
 };
 pub use recommend::{RecommendedTrack, StreamingConfigSnapshot};
 #[allow(unused_imports)]
-pub use session::{DownloadOrigin, RefreshMode, StreamingEvent, StreamingSession};
+pub use session::{DownloadOptions, DownloadOrigin, RefreshMode, StreamingEvent, StreamingSession};

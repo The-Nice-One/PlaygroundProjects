@@ -127,7 +127,7 @@ pub fn decode_raw_planar(audio_path: &Path) -> Result<(Vec<Vec<f32>>, u32), Alig
     let track = format
         .tracks()
         .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some())
         .ok_or_else(|| AlignError::AudioDecode("no playable audio track found".into()))?;
     let track_id = track.id;
     let codec_params = track.codec_params.clone();
@@ -351,5 +351,17 @@ mod tests {
             let len = c.end_sample - c.start_sample;
             assert!(wav2vec2_conv_out_len(len) >= c.left_trim_frames + c.keep_frames);
         }
+    }
+
+    #[test]
+    fn test_decode_mono_16khz_accepts_video_first_mp4() {
+        let tmp = std::env::temp_dir().join(format!(
+            "retro_align_mp4_{}.mp4",
+            std::process::id()
+        ));
+        crate::playback::write_minimal_mp4(&tmp).unwrap();
+        let mono = decode_mono_16khz(&tmp).unwrap();
+        assert!(!mono.is_empty());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -1,9 +1,6 @@
 use directories::ProjectDirs;
 use discord_presence::Client;
-use kira::{
-    AudioManager, AudioManagerSettings, DefaultBackend, Tween,
-    sound::static_sound::StaticSoundData, sound::static_sound::StaticSoundHandle,
-};
+use kira::{AudioManager, AudioManagerSettings, DefaultBackend, Tween};
 use retro_engine::Stylize;
 use retro_engine::components::trait_def::Component;
 use retro_engine::components::*;
@@ -21,6 +18,7 @@ mod configuration;
 mod handlers;
 mod logger;
 mod overlay;
+mod playback;
 mod player;
 mod presence;
 mod streaming;
@@ -31,6 +29,7 @@ use builders::*;
 use components::*;
 use configuration::*;
 use logger::*;
+use playback::{PlaybackHandle, play_track};
 use player::*;
 use presence::*;
 use views::*;
@@ -77,6 +76,9 @@ fn main() {
         selected_playlist = previous_index;
     }
     let mut player = PlayerSession::default();
+    player.set_preferred_extension(Some(
+        configuration!().streaming.download_format.extension(),
+    ));
     if let Some(path) = playlist_paths.get(selected_playlist) {
         player.load_playlist(path);
         if configuration!().preshuffle {
@@ -96,6 +98,22 @@ fn main() {
     };
     start_discord_rpc(&discord_rpc, &mut discord_rpc_handles);
     ytdlp::is_available(&configuration!().streaming.ytdlp_path);
+    if configuration!().streaming.enabled
+        && configuration!().streaming.download_format == DownloadFormat::Mp4
+    {
+        let ffmpeg_path = configuration!().streaming.ffmpeg_path.clone();
+        if !ytdlp::is_ffmpeg_available(&ffmpeg_path) {
+            let msg = format!(
+                "MP4 downloads enabled, but ffmpeg was not found at '{}'",
+                ffmpeg_path
+            );
+            ::log::warn!("{}", msg);
+            logger!().add_entry(EntryId::Streaming, Entry::new(msg.clone()));
+            if let Some(entry) = logger!().get_entry(EntryId::Streaming) {
+                entry.fail(msg);
+            }
+        }
+    }
 
     let (media_tx, media_rx) = std::sync::mpsc::channel();
     let mut media_controls = {
@@ -143,7 +161,7 @@ fn main() {
     terminal.configuration.overwrite_lines = true;
 
     let mut manager = AudioManager::<DefaultBackend>::new(AudioManagerSettings::default()).unwrap();
-    let mut sound: Option<StaticSoundHandle> = None;
+    let mut sound: Option<PlaybackHandle> = None;
 
     let mut side_bar = VerticalLine::default();
     side_bar
@@ -215,6 +233,7 @@ fn main() {
     let mut next_track_id: u64 = 1;
     let mut active_track_id: Option<u64> = None;
     let mut active_track_duration_ms: u64 = 0;
+    let mut playback_failures_in_row: usize = 0;
 
     while running {
         terminal.poll(100);
@@ -225,7 +244,10 @@ fn main() {
             last_topup_refresh_attempt = Some(std::time::Instant::now());
         }
 
-        if manager.main_track().num_sounds() == 0 && !player.songs.is_empty() {
+        if manager.main_track().num_sounds() == 0
+            && !player.songs.is_empty()
+            && playback_failures_in_row < player.songs.len()
+        {
             if is_navigating_previous {
                 is_navigating_previous = false;
             } else {
@@ -253,49 +275,67 @@ fn main() {
                 }
             }
 
-            if let Some((_, path)) = player.current() {
-                let sound_data = StaticSoundData::from_file(path).unwrap();
-                let duration = sound_data.unsliced_duration();
-                player_bar.maximum = duration.as_secs() as u32;
-                sound = Some(manager.play(sound_data.clone()).unwrap());
-                sound
-                    .as_mut()
-                    .unwrap()
-                    .set_volume(volume_bar.db, kira::Tween::default());
-
-                let song_name = player.current().unwrap().0.clone();
-                let track_id = next_track_id;
-                next_track_id = next_track_id.wrapping_add(1).max(1);
-                active_track_id = Some(track_id);
-                let duration_ms = duration.as_millis() as u64;
-                active_track_duration_ms = duration_ms;
-                if let Some(lyrics) = crate::streaming::load_lyrics_for_track(
-                    std::path::Path::new(path),
-                    Some(duration_ms),
+            if let Some((song_name, path)) = player.current().map(|(n, p)| (n.clone(), p.clone())) {
+                match play_track(
+                    &mut manager,
+                    std::path::Path::new(&path),
+                    kira::Decibels(volume_bar.db),
                 ) {
-                    overlay_bridge.set_track(
-                        track_id,
-                        lyrics.granularity,
-                        lyrics.lines,
-                        duration_ms,
-                    );
-                } else {
-                    overlay_bridge.clear_track();
+                    Ok((handle, duration)) => {
+                        playback_failures_in_row = 0;
+                        player_bar.maximum = duration.as_secs() as u32;
+                        sound = Some(handle);
+
+                        let track_id = next_track_id;
+                        next_track_id = next_track_id.wrapping_add(1).max(1);
+                        active_track_id = Some(track_id);
+                        let duration_ms = duration.as_millis() as u64;
+                        active_track_duration_ms = duration_ms;
+                        if let Some(lyrics) = crate::streaming::load_lyrics_for_track(
+                            std::path::Path::new(&path),
+                            Some(duration_ms),
+                        ) {
+                            overlay_bridge.set_track(
+                                track_id,
+                                lyrics.granularity,
+                                lyrics.lines,
+                                duration_ms,
+                            );
+                        } else {
+                            overlay_bridge.clear_track();
+                        }
+
+                        media_controls
+                            .set_metadata(MediaMetadata {
+                                title: Some(&song_name),
+                                artist: Some("Retro Player"),
+                                album: None,
+                                duration: Some(std::time::Duration::from_secs(
+                                    player_bar.maximum as u64,
+                                )),
+                                cover_url: None,
+                            })
+                            .ok();
+
+                        update_song_list(&mut song_list, &player);
+                        let activity = build_activity(&player);
+                        update_discord_rpc(&discord_rpc, &mut discord_rpc_handles, activity);
+                    }
+                    Err(err) => {
+                        playback_failures_in_row += 1;
+                        sound = None;
+                        overlay_bridge.clear_track();
+                        active_track_id = None;
+                        logger!().add_entry(
+                            EntryId::Player,
+                            Entry::new(format!("Failed to play {}: {}", song_name, err)),
+                        );
+                        if let Some(entry) = logger!().get_entry(EntryId::Player) {
+                            entry.fail(format!("Failed to play {}: {}", song_name, err));
+                        }
+                        update_song_list(&mut song_list, &player);
+                    }
                 }
-
-                media_controls
-                    .set_metadata(MediaMetadata {
-                        title: Some(&song_name),
-                        artist: Some("Retro Player"),
-                        album: None,
-                        duration: Some(std::time::Duration::from_secs(player_bar.maximum as u64)),
-                        cover_url: None,
-                    })
-                    .ok();
-
-                update_song_list(&mut song_list, &player);
-                let activity = build_activity(&player);
-                update_discord_rpc(&discord_rpc, &mut discord_rpc_handles, activity);
             }
         }
 
@@ -336,11 +376,13 @@ fn main() {
                     }
                 }
                 MediaControlEvent::Next => {
+                    playback_failures_in_row = 0;
                     if let Some(s) = sound.as_mut() {
                         s.stop(Tween::default());
                     }
                 }
                 MediaControlEvent::Previous => {
+                    playback_failures_in_row = 0;
                     player.previous();
                     is_navigating_previous = true;
                     if let Some(s) = sound.as_mut() {
@@ -422,12 +464,20 @@ fn main() {
                         Entry::new(format!("Downloading: {}", key)),
                     );
                 }
+                StreamingEvent::DownloadStatus(_key, status) => {
+                    logger!().add_entry(EntryId::Streaming, Entry::new(status));
+                }
                 StreamingEvent::DownloadComplete {
                     song_key,
                     path,
                     origin,
                     ..
                 } => {
+                    let cached_filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("{}.mp3", song_key));
                     let current_playlist = playlist_dropdown
                         .current_path()
                         .map(std::path::PathBuf::from);
@@ -446,10 +496,7 @@ fn main() {
                         // User switched playlists while this download was in flight.
                         // Keep file on disk in target_playlist cache, but drop from current queue.
                         let rec_dir = target_playlist.join("recommendations");
-                        let _ = crate::streaming::record_download(
-                            &rec_dir,
-                            &format!("{}.mp3", song_key),
-                        );
+                        let _ = crate::streaming::record_download(&rec_dir, &cached_filename);
                         let _ = crate::streaming::prune_cache(target_playlist, limit, &[]);
                         if matches!(
                             origin,
@@ -471,10 +518,8 @@ fn main() {
                                 let active: Vec<&str> =
                                     player.songs.values().map(|s| s.as_str()).collect();
                                 let rec_dir = playlist_dir.join("recommendations");
-                                let _ = crate::streaming::record_download(
-                                    &rec_dir,
-                                    &format!("{}.mp3", song_key),
-                                );
+                                let _ =
+                                    crate::streaming::record_download(&rec_dir, &cached_filename);
                                 let _ =
                                     crate::streaming::prune_cache(&playlist_dir, limit, &active);
                             }
@@ -489,14 +534,13 @@ fn main() {
                                 let active: Vec<&str> =
                                     player.songs.values().map(|s| s.as_str()).collect();
                                 let rec_dir = playlist_dir.join("recommendations");
-                                let _ = crate::streaming::record_download(
-                                    &rec_dir,
-                                    &format!("{}.mp3", song_key),
-                                );
+                                let _ =
+                                    crate::streaming::record_download(&rec_dir, &cached_filename);
                                 let _ =
                                     crate::streaming::prune_cache(&playlist_dir, limit, &active);
                             }
                         }
+                        playback_failures_in_row = 0;
                         update_song_list(&mut song_list, &player);
                     }
                     if let Some(entry) = logger!().get_entry(EntryId::Streaming) {
@@ -583,7 +627,8 @@ fn main() {
                                 std::path::PathBuf::from(".")
                             };
                         let download_dir = base_dir.join("recommendations");
-                        let ytdlp_path = config.streaming.ytdlp_path.clone();
+                        let download_options =
+                            crate::streaming::DownloadOptions::from_streaming(&config.streaming);
                         let lyrics_config = config.lyrics.clone();
                         drop(config);
 
@@ -591,7 +636,7 @@ fn main() {
                         streaming_session.start_download(
                             candidate,
                             download_dir,
-                            ytdlp_path,
+                            download_options,
                             lyrics_config,
                             crate::streaming::session::DownloadOrigin::Streaming { playlist_dir },
                         );
@@ -653,6 +698,7 @@ fn main() {
                         if key_event.kind == retro_engine::KeyEventKind::Release
                 );
                 if !is_release {
+                    playback_failures_in_row = 0;
                     view.handle_event(&event, &mut view_state);
                 }
             }

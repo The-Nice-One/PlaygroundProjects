@@ -70,11 +70,9 @@ impl View<ViewState<'_>> for ControlView {
         }
 
         use kira::Tween;
-        state
-            .sound
-            .as_mut()
-            .unwrap()
-            .set_volume(state.volume_bar.db, Tween::default());
+        if let Some(s) = state.sound.as_mut() {
+            s.set_volume(state.volume_bar.db, Tween::default());
+        }
     }
 
     fn render(&self, state: &mut ViewState) -> String {

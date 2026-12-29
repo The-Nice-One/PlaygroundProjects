@@ -6,7 +6,6 @@ edition = "2024"
 [features]
 default = ["local-alignment"]
 local-alignment = [
-    "dep:symphonia",
     "dep:rubato",
     "dep:rustfft",
     "dep:any_ascii",
@@ -38,7 +37,7 @@ serde_json = "1.0"
 lofty = "0.21"
 tiny-skia = "0.12"
 cosmic-text = "0.16"
-symphonia = { version = "0.5", optional = true, default-features = false, features = [
+symphonia = { version = "0.5", default-features = false, features = [
     "mp3", "flac", "pcm", "wav", "ogg", "vorbis", "isomp4", "aac", "alac"
 ] }
 rubato = { version = "5.1", optional = true }

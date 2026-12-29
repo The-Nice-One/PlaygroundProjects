@@ -346,6 +346,15 @@ pub fn is_available(ytdlp_path: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True if `ffmpeg` resolves and runs cleanly.
+pub fn is_ffmpeg_available(ffmpeg_path: &str) -> bool {
+    Command::new(ffmpeg_path)
+        .arg("-version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
 /// Runs `yt-dlp --dump-json "ytsearch{count}:{query}"`.
 pub fn search(ytdlp_path: &str, query: &str, count: u32) -> anyhow::Result<Vec<YtdlpCandidate>> {
     let search_term = format!("ytsearch{}:{}", count, query);
@@ -510,8 +519,140 @@ pub fn pick_best<'a>(
     best.map(|(candidate, _)| candidate)
 }
 
-/// Downloads and extracts audio for a single video ID or direct URL to `output_path`.
-pub fn download(ytdlp_path: &str, video_id_or_url: &str, output_path: &Path) -> anyhow::Result<()> {
+/// Builds CLI arguments for `yt-dlp` in either MP3 audio or MP4 video+audio mode.
+pub fn build_ytdlp_download_args(
+    ffmpeg_path: &str,
+    format: crate::configuration::DownloadFormat,
+    mp4: &crate::configuration::Mp4Config,
+    url: &str,
+    output_template: &str,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let trimmed_ffmpeg = ffmpeg_path.trim();
+    if !trimmed_ffmpeg.is_empty() && trimmed_ffmpeg != "ffmpeg" {
+        args.push("--ffmpeg-location".to_string());
+        args.push(trimmed_ffmpeg.to_string());
+    }
+
+    match format {
+        crate::configuration::DownloadFormat::Mp3 => {
+            args.extend([
+                "-f".to_string(),
+                "ba".to_string(),
+                "-x".to_string(),
+                "--audio-format".to_string(),
+                "mp3".to_string(),
+                "--audio-quality".to_string(),
+                "320".to_string(),
+            ]);
+        }
+        crate::configuration::DownloadFormat::Mp4 => {
+            let profile = mp4.resolve_profile();
+            let selector = match (profile.reencode_video, profile.max_height) {
+                (false, None) => "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b".to_string(),
+                (false, Some(h)) => format!(
+                    "bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}][ext=mp4]/b[height<={h}]/bv*+ba/b"
+                ),
+                (true, None) => "bv*+ba/b".to_string(),
+                (true, Some(h)) => format!("bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"),
+            };
+            args.extend([
+                "-f".to_string(),
+                selector,
+                "--merge-output-format".to_string(),
+                "mp4".to_string(),
+            ]);
+        }
+    }
+
+    args.extend([
+        "-o".to_string(),
+        output_template.to_string(),
+        "--write-thumbnail".to_string(),
+        "--convert-thumbnails".to_string(),
+        "jpg".to_string(),
+        "--no-warnings".to_string(),
+        url.to_string(),
+    ]);
+    args
+}
+
+/// Builds FFmpeg CLI arguments for optional MP4 transcoding, audio compatibility fixups, or `+faststart`.
+/// Returns `None` when no remuxing or re-encoding is needed.
+pub fn build_ffmpeg_mp4_args(
+    input: &Path,
+    output: &Path,
+    profile: &crate::configuration::ResolvedMp4Profile,
+    audio_supported: bool,
+) -> Option<Vec<String>> {
+    if !profile.reencode_video && audio_supported && !profile.faststart {
+        return None;
+    }
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        input.to_string_lossy().to_string(),
+        "-map".to_string(),
+        "0:v:0?".to_string(),
+        "-map".to_string(),
+        "0:a:0".to_string(),
+    ];
+
+    if profile.reencode_video {
+        args.extend([
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-crf".to_string(),
+            profile.crf.to_string(),
+            "-preset".to_string(),
+            profile.encoder_preset.clone(),
+            "-pix_fmt".to_string(),
+            "yuv420p".to_string(),
+        ]);
+        if let Some(h) = profile.max_height {
+            args.push("-vf".to_string());
+            args.push(format!("scale=-2:'min(ih,{})'", h));
+        }
+        args.extend([
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            profile.audio_bitrate.clone(),
+        ]);
+    } else if audio_supported {
+        args.extend(["-c".to_string(), "copy".to_string()]);
+    } else {
+        args.extend([
+            "-c:v".to_string(),
+            "copy".to_string(),
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            profile.audio_bitrate.clone(),
+        ]);
+    }
+
+    if profile.faststart {
+        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+    }
+    args.extend([
+        "-f".to_string(),
+        "mp4".to_string(),
+        output.to_string_lossy().to_string(),
+    ]);
+    Some(args)
+}
+
+/// Downloads media (audio `.mp3` or video+audio `.mp4`) for a video ID or URL via `yt-dlp`.
+pub fn download_media(
+    ytdlp_path: &str,
+    ffmpeg_path: &str,
+    format: crate::configuration::DownloadFormat,
+    mp4: &crate::configuration::Mp4Config,
+    video_id_or_url: &str,
+    output_path: &Path,
+) -> anyhow::Result<()> {
     if let Some(parent) = output_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -521,33 +662,284 @@ pub fn download(ytdlp_path: &str, video_id_or_url: &str, output_path: &Path) -> 
     } else {
         format!("https://www.youtube.com/watch?v={}", video_id_or_url)
     };
-
-    let output = Command::new(ytdlp_path)
-        .arg("-f")
-        .arg("ba")
-        .arg("-x")
-        .arg("--audio-format")
-        .arg("mp3")
-        .arg("--audio-quality")
-        .arg("320")
-        .arg("-o")
-        .arg(output_template.to_string_lossy().as_ref())
-        .arg("--write-thumbnail")
-        .arg("--convert-thumbnails")
-        .arg("jpg")
-        .arg("--no-warnings")
-        .arg(&url)
-        .output()?;
-
+    let args = build_ytdlp_download_args(
+        ffmpeg_path,
+        format,
+        mp4,
+        &url,
+        output_template.to_string_lossy().as_ref(),
+    );
+    let output = Command::new(ytdlp_path).args(&args).output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("yt-dlp download failed: {}", stderr);
     }
-
+    if !output_path.exists() {
+        anyhow::bail!(
+            "yt-dlp completed without creating expected file {:?} (check that ffmpeg at '{}' is installed)",
+            output_path,
+            ffmpeg_path
+        );
+    }
     Ok(())
 }
 
+/// Runs FFmpeg post-processing on `input` into `output` when required by `mp4` or audio codec compatibility.
+pub fn process_mp4_with_ffmpeg(
+    ffmpeg_path: &str,
+    input: &Path,
+    output: &Path,
+    mp4: &crate::configuration::Mp4Config,
+    audio_supported: bool,
+) -> anyhow::Result<bool> {
+    let profile = mp4.resolve_profile();
+    let Some(args) = build_ffmpeg_mp4_args(input, output, &profile, audio_supported) else {
+        return Ok(false);
+    };
+    let result = Command::new(ffmpeg_path).args(&args).output()?;
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        anyhow::bail!("ffmpeg mp4 processing failed: {}", stderr);
+    }
+    Ok(true)
+}
+
 /// Writes artist/title/album and optional lyrics tags onto a downloaded file.
+const MP4_SOURCE_URL_MEAN: &str = "com.apple.iTunes";
+const MP4_SOURCE_URL_NAME: &str = "AudioSourceUrl";
+
+#[derive(Clone)]
+struct Mp4AtomSpan {
+    start: usize,
+    size: usize,
+    header: usize,
+    extended: bool,
+    fourcc: [u8; 4],
+}
+
+impl Mp4AtomSpan {
+    fn payload_start(&self) -> usize {
+        self.start + self.header
+    }
+    fn end(&self) -> usize {
+        self.start + self.size
+    }
+    fn len(&self) -> usize {
+        self.size
+    }
+}
+
+fn parse_mp4_atom_spans(data: &[u8], start: usize, end: usize) -> anyhow::Result<Vec<Mp4AtomSpan>> {
+    let mut out = Vec::new();
+    let mut pos = start;
+    while pos + 8 <= end {
+        let size32 = u32::from_be_bytes(data[pos..pos + 4].try_into()?) as usize;
+        let fourcc: [u8; 4] = data[pos + 4..pos + 8].try_into()?;
+        let (size, header, extended) = if size32 == 1 {
+            if pos + 16 > end {
+                break;
+            }
+            let size64 = u64::from_be_bytes(data[pos + 8..pos + 16].try_into()?) as usize;
+            (size64, 16, true)
+        } else if size32 == 0 {
+            (end - pos, 8, false)
+        } else {
+            (size32, 8, false)
+        };
+        if size < header || pos + size > end {
+            break;
+        }
+        out.push(Mp4AtomSpan {
+            start: pos,
+            size,
+            header,
+            extended,
+            fourcc,
+        });
+        pos += size;
+    }
+    Ok(out)
+}
+
+fn build_empty_mp4_meta_atom() -> Vec<u8> {
+    let mut hdlr = Vec::with_capacity(33);
+    hdlr.extend_from_slice(&33_u32.to_be_bytes());
+    hdlr.extend_from_slice(b"hdlr");
+    hdlr.extend_from_slice(&[0u8; 8]);
+    hdlr.extend_from_slice(b"mdir");
+    hdlr.extend_from_slice(b"appl");
+    hdlr.extend_from_slice(&[0u8; 9]);
+
+    let meta_len = (12 + hdlr.len()) as u32;
+    let mut meta = Vec::with_capacity(meta_len as usize);
+    meta.extend_from_slice(&meta_len.to_be_bytes());
+    meta.extend_from_slice(b"meta");
+    meta.extend_from_slice(&[0u8; 4]);
+    meta.extend_from_slice(&hdlr);
+    meta
+}
+
+fn shift_mp4_chunk_offsets(
+    data: &mut [u8],
+    start: usize,
+    end: usize,
+    threshold: u64,
+    delta: u64,
+) -> anyhow::Result<()> {
+    const CONTAINERS: &[[u8; 4]] = &[*b"trak", *b"mdia", *b"minf", *b"stbl"];
+    for span in parse_mp4_atom_spans(data, start, end)? {
+        if CONTAINERS.contains(&span.fourcc) {
+            shift_mp4_chunk_offsets(data, span.payload_start(), span.end(), threshold, delta)?;
+        } else if &span.fourcc == b"stco" {
+            let base = span.payload_start();
+            if base + 8 <= span.end() {
+                let count = u32::from_be_bytes(data[base + 4..base + 8].try_into()?) as usize;
+                for i in 0..count {
+                    let off = base + 8 + i * 4;
+                    if off + 4 > span.end() {
+                        break;
+                    }
+                    let val = u32::from_be_bytes(data[off..off + 4].try_into()?) as u64;
+                    if val >= threshold {
+                        let updated = (val + delta) as u32;
+                        data[off..off + 4].copy_from_slice(&updated.to_be_bytes());
+                    }
+                }
+            }
+        } else if &span.fourcc == b"co64" {
+            let base = span.payload_start();
+            if base + 8 <= span.end() {
+                let count = u32::from_be_bytes(data[base + 4..base + 8].try_into()?) as usize;
+                for i in 0..count {
+                    let off = base + 8 + i * 8;
+                    if off + 8 > span.end() {
+                        break;
+                    }
+                    let val = u64::from_be_bytes(data[off..off + 8].try_into()?);
+                    if val >= threshold {
+                        let updated = val + delta;
+                        data[off..off + 8].copy_from_slice(&updated.to_be_bytes());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures `moov/udta/meta` exists before `lofty` writes MP4 tags when `moov` precedes `mdat`,
+/// preventing lofty 0.21.1 from leaving `stco`/`co64` offsets stale in its `udta`/`meta` creation path.
+pub fn ensure_mp4_meta_for_faststart(path: &Path) -> anyhow::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut data = std::fs::read(path)?;
+    let top_atoms = parse_mp4_atom_spans(&data, 0, data.len())?;
+    let Some(moov) = top_atoms.iter().find(|a| &a.fourcc == b"moov").cloned() else {
+        return Ok(());
+    };
+    let Some(mdat) = top_atoms.iter().find(|a| &a.fourcc == b"mdat").cloned() else {
+        return Ok(());
+    };
+    if moov.start > mdat.start || moov.extended {
+        return Ok(());
+    }
+
+    let moov_children = parse_mp4_atom_spans(&data, moov.payload_start(), moov.end())?;
+    let existing_udta = moov_children.iter().find(|a| &a.fourcc == b"udta").cloned();
+
+    let (insert_pos, insert_bytes, update_udta_at): (usize, Vec<u8>, Option<(usize, u32)>) =
+        if let Some(ref udta) = existing_udta {
+            if udta.extended {
+                return Ok(());
+            }
+            let udta_children = parse_mp4_atom_spans(&data, udta.payload_start(), udta.end())?;
+            if udta_children.iter().any(|a| &a.fourcc == b"meta") {
+                return Ok(());
+            }
+            let meta = build_empty_mp4_meta_atom();
+            let new_udta_size = (udta.len() + meta.len()) as u32;
+            (udta.payload_start(), meta, Some((udta.start, new_udta_size)))
+        } else {
+            let meta = build_empty_mp4_meta_atom();
+            let mut udta = Vec::with_capacity(8 + meta.len());
+            udta.extend_from_slice(&((8 + meta.len()) as u32).to_be_bytes());
+            udta.extend_from_slice(b"udta");
+            udta.extend_from_slice(&meta);
+            (moov.end(), udta, None)
+        };
+
+    let delta = insert_bytes.len() as u64;
+    if let Some((udta_start, new_udta_size)) = update_udta_at {
+        data[udta_start..udta_start + 4].copy_from_slice(&new_udta_size.to_be_bytes());
+    }
+    let new_moov_size = (moov.len() + insert_bytes.len()) as u32;
+    data[moov.start..moov.start + 4].copy_from_slice(&new_moov_size.to_be_bytes());
+
+    shift_mp4_chunk_offsets(
+        &mut data,
+        moov.payload_start(),
+        moov.end(),
+        insert_pos as u64,
+        delta,
+    )?;
+    data.splice(insert_pos..insert_pos, insert_bytes);
+
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&data)?;
+    Ok(())
+}
+
+/// Reads the embedded source URL across standard tags and MP4 iTunes freeform atoms.
+pub fn read_audio_source_url(path: &Path, tagged_file: &lofty::file::TaggedFile) -> Option<String> {
+    use lofty::config::ParseOptions;
+    use lofty::file::{AudioFile, FileType, TaggedFileExt};
+    use lofty::mp4::{AtomData, AtomIdent, Mp4File};
+    use lofty::tag::{ItemKey, ItemValue};
+
+    if let Some(tag) = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag())
+        && let Some(item) = tag.get(&ItemKey::AudioSourceUrl)
+    {
+        match item.value() {
+            ItemValue::Locator(s) | ItemValue::Text(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if tagged_file.file_type() == FileType::Mp4
+        && let Ok(mut file) = std::fs::File::open(path)
+        && let Ok(mp4) = Mp4File::read_from(&mut file, ParseOptions::new().read_properties(false))
+        && let Some(ilst) = mp4.ilst()
+    {
+        let ident = AtomIdent::Freeform {
+            mean: std::borrow::Cow::Borrowed(MP4_SOURCE_URL_MEAN),
+            name: std::borrow::Cow::Borrowed(MP4_SOURCE_URL_NAME),
+        };
+        if let Some(atom) = ilst.get(&ident) {
+            for data in atom.data() {
+                if let AtomData::UTF8(s) | AtomData::UTF16(s) = data {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 pub fn tag_file(
     path: &Path,
     artists: &[String],
@@ -556,13 +948,63 @@ pub fn tag_file(
     url: &str,
     lyrics: Option<&str>,
 ) -> anyhow::Result<()> {
-    use lofty::config::WriteOptions;
-    use lofty::file::TaggedFileExt;
+    use lofty::config::{ParseOptions, WriteOptions};
+    use lofty::file::{AudioFile, FileType, TaggedFileExt};
+    use lofty::mp4::{Atom, AtomData, AtomIdent, Mp4File};
     use lofty::picture::{MimeType, Picture, PictureType};
     use lofty::probe::Probe;
-    use lofty::tag::{Accessor, ItemKey, ItemValue, Tag, TagExt, TagItem};
+    use lofty::tag::{Accessor, ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 
     let mut tagged_file = Probe::open(path)?.read()?;
+    let artist_str = if artists.is_empty() {
+        "Unknown Artist".to_string()
+    } else {
+        artists.join(", ")
+    };
+    let album_str = album.unwrap_or(title).to_string();
+    let thumb_path = path.with_extension("jpg");
+
+    if tagged_file.file_type() == FileType::Mp4 {
+        drop(tagged_file);
+        ensure_mp4_meta_for_faststart(path)?;
+        let mut mp4_file = {
+            let mut file = std::fs::File::open(path)?;
+            Mp4File::read_from(&mut file, ParseOptions::new())?
+        };
+        let mut ilst = mp4_file.remove_ilst().unwrap_or_default();
+        ilst.set_artist(artist_str);
+        ilst.set_title(title.to_string());
+        ilst.set_album(album_str);
+        ilst.replace_atom(Atom::new(
+            AtomIdent::Freeform {
+                mean: std::borrow::Cow::Borrowed(MP4_SOURCE_URL_MEAN),
+                name: std::borrow::Cow::Borrowed(MP4_SOURCE_URL_NAME),
+            },
+            AtomData::UTF8(url.to_string()),
+        ));
+        if let Some(lyr) = lyrics {
+            ilst.replace_atom(Atom::new(
+                AtomIdent::Fourcc(*b"\xa9lyr"),
+                AtomData::UTF8(lyr.to_string()),
+            ));
+        }
+        if thumb_path.exists() {
+            if let Ok(pic_data) = std::fs::read(&thumb_path) {
+                let pic = Picture::new_unchecked(
+                    PictureType::CoverFront,
+                    Some(MimeType::Jpeg),
+                    Some(String::new()),
+                    pic_data,
+                );
+                ilst.remove_pictures();
+                ilst.insert_picture(pic);
+            }
+            let _ = std::fs::remove_file(&thumb_path);
+        }
+        ilst.save_to_path(path, WriteOptions::default())?;
+        return Ok(());
+    }
+
     let tag_type = tagged_file.primary_tag_type();
 
     if tagged_file.primary_tag().is_none() {
@@ -572,18 +1014,9 @@ pub fn tag_file(
     let tag = tagged_file
         .primary_tag_mut()
         .expect("tag was just inserted if missing");
-    let artist_str = if artists.is_empty() {
-        "Unknown Artist".to_string()
-    } else {
-        artists.join(", ")
-    };
     tag.set_artist(artist_str);
     tag.set_title(title.to_string());
-    if let Some(alb) = album {
-        tag.set_album(alb.to_string());
-    } else {
-        tag.set_album(title.to_string());
-    }
+    tag.set_album(album_str);
 
     tag.insert(TagItem::new(
         ItemKey::AudioSourceUrl,
@@ -597,7 +1030,6 @@ pub fn tag_file(
         ));
     }
 
-    let thumb_path = path.with_extension("jpg");
     if thumb_path.exists() {
         if let Ok(pic_data) = std::fs::read(&thumb_path) {
             let pic = Picture::new_unchecked(
@@ -612,7 +1044,9 @@ pub fn tag_file(
     }
 
     let mut write_options = WriteOptions::new();
-    write_options.use_id3v23(true);
+    if tag_type == TagType::Id3v2 {
+        write_options.use_id3v23(true);
+    }
     tag.save_to_path(path, write_options)?;
     Ok(())
 }
@@ -658,7 +1092,7 @@ fn split_artist_credits(raw: &str) -> Vec<String> {
 pub fn read_track_metadata(path: &Path) -> TrackFileMetadata {
     use lofty::file::{AudioFile, TaggedFileExt};
     use lofty::probe::Probe;
-    use lofty::tag::{Accessor, ItemKey, ItemValue};
+    use lofty::tag::Accessor;
 
     let stem = path
         .file_stem()
@@ -691,9 +1125,10 @@ pub fn read_track_metadata(path: &Path) -> TrackFileMetadata {
 
     let dur = tagged_file.properties().duration().as_secs_f64();
     let duration_secs = if dur > 0.0 { Some(dur) } else { None };
+    let video_url = read_audio_source_url(path, &tagged_file);
     let tag = tagged_file.primary_tag().or_else(|| tagged_file.first_tag());
 
-    let (artists, title, album, video_url) = if let Some(t) = tag {
+    let (artists, title, album) = if let Some(t) = tag {
         let artists = t
             .artist()
             .map(|a| split_artist_credits(a.as_ref()))
@@ -708,22 +1143,9 @@ pub fn read_track_metadata(path: &Path) -> TrackFileMetadata {
             .album()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let video_url = t
-            .get(&ItemKey::AudioSourceUrl)
-            .and_then(|item| match item.value() {
-                ItemValue::Locator(s) | ItemValue::Text(s) => {
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    }
-                }
-                _ => None,
-            });
-        (artists, title, album, video_url)
+        (artists, title, album)
     } else {
-        (fallback_artists, fallback_title, None, None)
+        (fallback_artists, fallback_title, None)
     };
 
     TrackFileMetadata {
@@ -737,11 +1159,16 @@ pub fn read_track_metadata(path: &Path) -> TrackFileMetadata {
 
 pub fn embed_lyrics_only(path: &Path, lyrics_content: &str) -> anyhow::Result<()> {
     use lofty::config::WriteOptions;
-    use lofty::file::TaggedFileExt;
+    use lofty::file::{FileType, TaggedFileExt};
     use lofty::probe::Probe;
     use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 
     let mut tagged_file = Probe::open(path)?.read()?;
+    if tagged_file.file_type() == FileType::Mp4 {
+        drop(tagged_file);
+        ensure_mp4_meta_for_faststart(path)?;
+        tagged_file = Probe::open(path)?.read()?;
+    }
     let tag_type = tagged_file.primary_tag_type();
 
     if tagged_file.primary_tag().is_none() {
@@ -1111,5 +1538,170 @@ mod tests {
         assert_eq!(lyrics_items, vec!["[00:12.15] <00:12.15>Updated"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_mp4_tag_file_read_metadata_and_embed_lyrics_only_preserve_all_atoms() {
+        use lofty::file::{AudioFile, TaggedFileExt};
+        use lofty::mp4::{AtomData, AtomIdent, Mp4File};
+        use lofty::probe::Probe;
+        use lofty::tag::{Accessor, ItemKey};
+
+        let root =
+            std::env::temp_dir().join(format!("retro_test_mp4_tags_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mp4 = root.join("Ignored - Name.mp4");
+        crate::playback::write_minimal_mp4(&mp4).unwrap();
+        let thumb = mp4.with_extension("jpg");
+        std::fs::write(&thumb, &[0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+
+        tag_file(
+            &mp4,
+            &["Duumu".to_string(), "ÊMIA".to_string()],
+            "Forward",
+            Some("Forward EP"),
+            "https://www.youtube.com/watch?v=Ba_n0eHnNDc",
+            Some("[00:01.00] Old sentence"),
+        )
+        .unwrap();
+        assert!(!thumb.exists());
+
+        let meta = read_track_metadata(&mp4);
+        assert_eq!(meta.artists, vec!["Duumu".to_string(), "ÊMIA".to_string()]);
+        assert_eq!(meta.title, "Forward");
+        assert_eq!(meta.album.as_deref(), Some("Forward EP"));
+        assert_eq!(
+            meta.video_url.as_deref(),
+            Some("https://www.youtube.com/watch?v=Ba_n0eHnNDc")
+        );
+        assert!(meta.duration_secs.is_some());
+
+        embed_lyrics_only(&mp4, "[00:01.00] <00:01.00>Updated <00:01.50>word").unwrap();
+
+        let tf = Probe::open(&mp4).unwrap().read().unwrap();
+        let tag = tf.primary_tag().unwrap();
+        assert_eq!(tag.artist().as_deref(), Some("Duumu, ÊMIA"));
+        assert_eq!(tag.title().as_deref(), Some("Forward"));
+        assert_eq!(tag.album().as_deref(), Some("Forward EP"));
+        assert_eq!(tag.pictures().len(), 1);
+        assert_eq!(
+            tag.get_string(&ItemKey::Lyrics),
+            Some("[00:01.00] <00:01.00>Updated <00:01.50>word")
+        );
+        assert_eq!(
+            read_audio_source_url(&mp4, &tf).as_deref(),
+            Some("https://www.youtube.com/watch?v=Ba_n0eHnNDc")
+        );
+
+        let mut f = std::fs::File::open(&mp4).unwrap();
+        let mp4_file =
+            Mp4File::read_from(&mut f, lofty::config::ParseOptions::new().read_properties(false))
+                .unwrap();
+        let ilst = mp4_file.ilst().unwrap();
+        assert!(ilst
+            .get(&AtomIdent::Freeform {
+                mean: std::borrow::Cow::Borrowed("com.apple.iTunes"),
+                name: std::borrow::Cow::Borrowed("AudioSourceUrl"),
+            })
+            .is_some_and(|atom| atom
+                .data()
+                .any(|d| matches!(d, AtomData::UTF8(s) if s == "https://www.youtube.com/watch?v=Ba_n0eHnNDc"))));
+
+        // Verify stco/co64 offsets in faststart MP4 remain valid for playback after lofty writes.
+        let mut dec = crate::playback::SymphoniaStreamDecoder::open(&mp4).unwrap();
+        use kira::sound::streaming::Decoder;
+        assert_eq!(dec.decode().unwrap().len(), 1024);
+        assert_eq!(dec.seek(0).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_build_ytdlp_download_args_mp3_and_mp4_modes() {
+        use crate::configuration::{DownloadFormat, Mp4Config, Mp4Preset};
+
+        let mp3_args = build_ytdlp_download_args(
+            "ffmpeg",
+            DownloadFormat::Mp3,
+            &Mp4Config::default(),
+            "https://www.youtube.com/watch?v=abc",
+            "out.%(ext)s",
+        );
+        assert!(mp3_args.windows(2).any(|w| w == ["--audio-format", "mp3"]));
+        assert!(!mp3_args.iter().any(|a| a == "--ffmpeg-location"));
+
+        let mp4_orig = build_ytdlp_download_args(
+            "C:/bin/ffmpeg.exe",
+            DownloadFormat::Mp4,
+            &Mp4Config::default(),
+            "https://www.youtube.com/watch?v=abc",
+            "out.%(ext)s",
+        );
+        assert!(mp4_orig
+            .windows(2)
+            .any(|w| w == ["--ffmpeg-location", "C:/bin/ffmpeg.exe"]));
+        assert!(mp4_orig
+            .windows(2)
+            .any(|w| w == ["--merge-output-format", "mp4"]));
+        assert!(mp4_orig.iter().any(|a| a.contains("bv*[ext=mp4]+ba[ext=m4a]")));
+
+        let compact = Mp4Config {
+            preset: Mp4Preset::Compact,
+            ..Default::default()
+        };
+        let mp4_compact = build_ytdlp_download_args(
+            "ffmpeg",
+            DownloadFormat::Mp4,
+            &compact,
+            "https://www.youtube.com/watch?v=abc",
+            "out.%(ext)s",
+        );
+        assert!(mp4_compact.iter().any(|a| a.contains("height<=720")));
+    }
+
+    #[test]
+    fn test_build_ffmpeg_mp4_args_across_presets_and_audio_compat() {
+        use crate::configuration::{Mp4Config, Mp4Preset};
+
+        let inp = Path::new("in.mp4");
+        let out = Path::new("out.mp4");
+
+        // Original + AAC + faststart=false -> no ffmpeg run needed.
+        let orig_nofs = Mp4Config {
+            preset: Mp4Preset::Original,
+            faststart: Some(false),
+            ..Default::default()
+        }
+        .resolve_profile();
+        assert!(build_ffmpeg_mp4_args(inp, out, &orig_nofs, true).is_none());
+
+        // Original + AAC + faststart=true -> stream copy remux with +faststart.
+        let orig_fs = Mp4Config::default().resolve_profile();
+        let remux = build_ffmpeg_mp4_args(inp, out, &orig_fs, true).unwrap();
+        assert!(remux.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(remux.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+
+        // Original + incompatible audio (Opus) -> copy video, encode AAC.
+        let opus_fix = build_ffmpeg_mp4_args(inp, out, &orig_fs, false).unwrap();
+        assert!(opus_fix.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(opus_fix.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(opus_fix.windows(2).any(|w| w == ["-b:a", "256k"]));
+
+        // Compact preset -> libx264 CRF 28, yuv420p, scale<=720, aac 128k, +faststart.
+        let compact = Mp4Config {
+            preset: Mp4Preset::Compact,
+            ..Default::default()
+        }
+        .resolve_profile();
+        let cmp_args = build_ffmpeg_mp4_args(inp, out, &compact, true).unwrap();
+        assert!(cmp_args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(cmp_args.windows(2).any(|w| w == ["-crf", "28"]));
+        assert!(cmp_args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(cmp_args
+            .windows(2)
+            .any(|w| w == ["-vf", "scale=-2:'min(ih,720)'"]));
+        assert!(cmp_args.windows(2).any(|w| w == ["-b:a", "128k"]));
     }
 }

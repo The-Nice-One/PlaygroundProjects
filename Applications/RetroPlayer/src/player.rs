@@ -6,7 +6,7 @@ use std::fs::read_dir;
 use std::path::Path;
 
 pub const ALLOWED_AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma",
+    "mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma", "mp4",
 ];
 
 pub fn is_allowed_audio_file(file_name: &str) -> bool {
@@ -21,9 +21,16 @@ pub fn is_allowed_audio_file(file_name: &str) -> bool {
 pub struct PlayerSession {
     pub songs: IndexMap<String, String>,
     pub current_index: usize,
+    pub preferred_extension: Option<String>,
 }
 
 impl PlayerSession {
+    pub fn set_preferred_extension(&mut self, ext: Option<&str>) {
+        self.preferred_extension = ext
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty());
+    }
+
     pub fn add_songs(&mut self, directory: &str) {
         let song_directory = match read_dir(directory) {
             Ok(value) => value,
@@ -51,6 +58,9 @@ impl PlayerSession {
                 None => continue,
             };
             let file_name = song.file_name().to_string_lossy().to_string();
+            if file_name.starts_with('.') {
+                continue;
+            }
 
             if file_type.is_dir() {
                 let lower = file_name.to_lowercase();
@@ -77,6 +87,22 @@ impl PlayerSession {
                 .1
                 .join(".")
                 .to_owned();
+
+            if let Some(existing_path) = self.songs.get(&song_name)
+                && let Some(pref) = self.preferred_extension.as_deref()
+            {
+                let existing_matches = Path::new(existing_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case(pref));
+                let new_matches = Path::new(&full_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case(pref));
+                if existing_matches && !new_matches {
+                    continue;
+                }
+            }
 
             self.songs.insert(song_name, full_path);
         }
@@ -227,6 +253,8 @@ mod tests {
         assert!(is_allowed_audio_file("track.aac"));
         assert!(is_allowed_audio_file("track.opus"));
         assert!(is_allowed_audio_file("track.wma"));
+        assert!(is_allowed_audio_file("track.mp4"));
+        assert!(is_allowed_audio_file("track.MP4"));
 
         assert!(!is_allowed_audio_file("track.lrc"));
         assert!(!is_allowed_audio_file("track.json"));
@@ -260,6 +288,36 @@ mod tests {
         assert!(!session.songs.contains_key("Ignored"));
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_add_songs_skips_hidden_and_prefers_configured_extension_on_stem_collision() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "retro_player_test_mp4_collision_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let hidden_dir = temp_dir.join(".retro_dl_1");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+
+        std::fs::write(hidden_dir.join("Staged.mp4"), b"staged").unwrap();
+        std::fs::write(temp_dir.join(".hidden.mp3"), b"hidden").unwrap();
+        std::fs::write(temp_dir.join("Artist - Track.mp3"), b"mp3").unwrap();
+        std::fs::write(temp_dir.join("Artist - Track.mp4"), b"mp4").unwrap();
+
+        let mut mp4_session = PlayerSession::default();
+        mp4_session.set_preferred_extension(Some("mp4"));
+        mp4_session.load_playlist(temp_dir.to_str().unwrap());
+        assert_eq!(mp4_session.songs.len(), 1);
+        assert!(mp4_session.songs["Artist - Track"].ends_with("Artist - Track.mp4"));
+
+        let mut mp3_session = PlayerSession::default();
+        mp3_session.set_preferred_extension(Some("mp3"));
+        mp3_session.load_playlist(temp_dir.to_str().unwrap());
+        assert_eq!(mp3_session.songs.len(), 1);
+        assert!(mp3_session.songs["Artist - Track"].ends_with("Artist - Track.mp3"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

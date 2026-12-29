@@ -42,10 +42,25 @@ recommendations_per_fetch = 8
 listenbrainz_mode = \"easy\"
 # Path to the yt-dlp executable, or just \"yt-dlp\" if it's on your PATH.
 ytdlp_path = \"yt-dlp\"
+# Path to the ffmpeg executable, or just \"ffmpeg\" if it's on your PATH.
+ffmpeg_path = \"ffmpeg\"
+# Output container format for downloaded tracks: \"mp3\" (audio only) or \"mp4\" (video + audio).
+download_format = \"mp3\"
 # Where downloaded tracks are saved. Leave blank to use songs_directory.
 download_directory = \"\"
 # Maximum number of downloaded recommendation songs to keep per playlist (0 to disable pruning).
 recommendations_cache_limit = 30
+
+# Optional MP4 download & FFmpeg compression settings (used when download_format = \"mp4\").
+[streaming.mp4]
+# Compression preset: \"original\" (no video re-encode), \"balanced\", \"compact\", or \"custom\".
+preset = \"original\"
+# Optional overrides (take precedence over preset; used directly when preset = \"custom\"):
+# crf = 23
+# encoder_preset = \"medium\"
+# audio_bitrate = \"192k\"
+# max_height = 1080
+# faststart = true
 
 # Lyrics fetching & embedding configuration.
 [lyrics]
@@ -144,6 +159,196 @@ pub struct ThemeTemplate {
     pub accent: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DownloadFormat {
+    #[default]
+    Mp3,
+    Mp4,
+}
+
+impl DownloadFormat {
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mp3" => Self::Mp3,
+            "mp4" => Self::Mp4,
+            other => {
+                log::warn!(
+                    "Unknown streaming.download_format '{}', falling back to mp3",
+                    other
+                );
+                Self::Mp3
+            }
+        }
+    }
+
+    pub fn extension(&self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::Mp4 => "mp4",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mp4Preset {
+    #[default]
+    Original,
+    Balanced,
+    Compact,
+    Custom,
+}
+
+impl Mp4Preset {
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "original" => Self::Original,
+            "balanced" => Self::Balanced,
+            "compact" => Self::Compact,
+            "custom" => Self::Custom,
+            other => {
+                log::warn!(
+                    "Unknown streaming.mp4.preset '{}', falling back to original",
+                    other
+                );
+                Self::Original
+            }
+        }
+    }
+}
+
+fn default_mp4_preset() -> String {
+    "original".to_string()
+}
+
+fn default_download_format() -> String {
+    "mp3".to_string()
+}
+
+fn default_ffmpeg_path() -> String {
+    "ffmpeg".to_string()
+}
+
+fn normalize_encoder_preset(s: &str) -> String {
+    const VALID: &[&str] = &[
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+        "slow",
+        "slower",
+        "veryslow",
+    ];
+    let lower = s.trim().to_ascii_lowercase();
+    if VALID.contains(&lower.as_str()) {
+        lower
+    } else {
+        log::warn!(
+            "Unknown streaming.mp4.encoder_preset '{}', falling back to medium",
+            s
+        );
+        "medium".to_string()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Mp4Template {
+    #[serde(default = "default_mp4_preset")]
+    pub preset: String,
+    #[serde(default)]
+    pub crf: Option<u8>,
+    #[serde(default)]
+    pub encoder_preset: Option<String>,
+    #[serde(default)]
+    pub audio_bitrate: Option<String>,
+    #[serde(default)]
+    pub max_height: Option<u32>,
+    #[serde(default)]
+    pub faststart: Option<bool>,
+}
+
+impl Default for Mp4Template {
+    fn default() -> Self {
+        Self {
+            preset: default_mp4_preset(),
+            crf: None,
+            encoder_preset: None,
+            audio_bitrate: None,
+            max_height: None,
+            faststart: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Mp4Config {
+    pub preset: Mp4Preset,
+    pub crf: Option<u8>,
+    pub encoder_preset: Option<String>,
+    pub audio_bitrate: Option<String>,
+    pub max_height: Option<u32>,
+    pub faststart: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedMp4Profile {
+    pub reencode_video: bool,
+    pub crf: u8,
+    pub encoder_preset: String,
+    pub audio_bitrate: String,
+    pub max_height: Option<u32>,
+    pub faststart: bool,
+}
+
+impl From<Mp4Template> for Mp4Config {
+    fn from(val: Mp4Template) -> Self {
+        Self {
+            preset: Mp4Preset::from_config_str(&val.preset),
+            crf: val.crf.map(|c| c.min(51)),
+            encoder_preset: val.encoder_preset.map(|s| normalize_encoder_preset(&s)),
+            audio_bitrate: val
+                .audio_bitrate
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            max_height: val.max_height.filter(|&h| h > 0),
+            faststart: val.faststart,
+        }
+    }
+}
+
+impl Mp4Config {
+    pub fn resolve_profile(&self) -> ResolvedMp4Profile {
+        let (base_reencode, base_crf, base_enc_preset, base_audio_bitrate, base_max_height) =
+            match self.preset {
+                Mp4Preset::Original => (false, 23, "medium", "256k", None),
+                Mp4Preset::Balanced => (true, 23, "medium", "192k", None),
+                Mp4Preset::Compact => (true, 28, "medium", "128k", Some(720)),
+                Mp4Preset::Custom => (true, 23, "medium", "192k", None),
+            };
+
+        let reencode_video =
+            base_reencode || self.crf.is_some() || self.encoder_preset.is_some();
+
+        ResolvedMp4Profile {
+            reencode_video,
+            crf: self.crf.unwrap_or(base_crf),
+            encoder_preset: self
+                .encoder_preset
+                .clone()
+                .unwrap_or_else(|| base_enc_preset.to_string()),
+            audio_bitrate: self
+                .audio_bitrate
+                .clone()
+                .unwrap_or_else(|| base_audio_bitrate.to_string()),
+            max_height: self.max_height.or(base_max_height),
+            faststart: self.faststart.unwrap_or(true),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct StreamingTemplate {
     #[serde(default = "default_streaming_enabled")]
@@ -156,10 +361,16 @@ pub struct StreamingTemplate {
     pub listenbrainz_mode: String,
     #[serde(default = "default_ytdlp_path")]
     pub ytdlp_path: String,
+    #[serde(default = "default_ffmpeg_path")]
+    pub ffmpeg_path: String,
+    #[serde(default = "default_download_format")]
+    pub download_format: String,
     #[serde(default)]
     pub download_directory: String,
     #[serde(default = "default_recommendations_cache_limit")]
     pub recommendations_cache_limit: usize,
+    #[serde(default)]
+    pub mp4: Mp4Template,
 }
 
 impl Default for StreamingTemplate {
@@ -170,8 +381,11 @@ impl Default for StreamingTemplate {
             recommendations_per_fetch: 8,
             listenbrainz_mode: "easy".to_string(),
             ytdlp_path: "yt-dlp".to_string(),
+            ffmpeg_path: "ffmpeg".to_string(),
+            download_format: "mp3".to_string(),
             download_directory: String::new(),
             recommendations_cache_limit: 30,
+            mp4: Mp4Template::default(),
         }
     }
 }
@@ -509,8 +723,11 @@ pub struct StreamingConfig {
     pub recommendations_per_fetch: usize,
     pub listenbrainz_mode: String,
     pub ytdlp_path: String,
+    pub ffmpeg_path: String,
+    pub download_format: DownloadFormat,
     pub download_directory: String,
     pub recommendations_cache_limit: usize,
+    pub mp4: Mp4Config,
 }
 
 impl From<StreamingTemplate> for StreamingConfig {
@@ -521,8 +738,11 @@ impl From<StreamingTemplate> for StreamingConfig {
             recommendations_per_fetch: value.recommendations_per_fetch,
             listenbrainz_mode: value.listenbrainz_mode,
             ytdlp_path: value.ytdlp_path,
+            ffmpeg_path: value.ffmpeg_path,
+            download_format: DownloadFormat::from_config_str(&value.download_format),
             download_directory: value.download_directory,
             recommendations_cache_limit: value.recommendations_cache_limit,
+            mp4: value.mp4.into(),
         }
     }
 }
@@ -535,8 +755,11 @@ impl std::default::Default for StreamingConfig {
             recommendations_per_fetch: 8,
             listenbrainz_mode: "easy".to_string(),
             ytdlp_path: "yt-dlp".to_string(),
+            ffmpeg_path: "ffmpeg".to_string(),
+            download_format: DownloadFormat::Mp3,
             download_directory: String::new(),
             recommendations_cache_limit: 30,
+            mp4: Mp4Config::default(),
         }
     }
 }
@@ -950,5 +1173,138 @@ mod tests {
             .unwrap()
             .into();
         assert_eq!(default_cfg.lyrics_layer.theme, OverlayThemeMode::Terminal);
+    }
+
+    #[test]
+    fn test_mp4_streaming_config_defaults_and_presets() {
+        let legacy_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [streaming]
+            enabled = true
+        "#;
+        let legacy_cfg: Configuration = toml::from_str::<ConfigurationTemplate>(legacy_toml)
+            .unwrap()
+            .into();
+        assert_eq!(legacy_cfg.streaming.download_format, DownloadFormat::Mp3);
+        assert_eq!(legacy_cfg.streaming.ffmpeg_path, "ffmpeg");
+        assert_eq!(legacy_cfg.streaming.mp4.preset, Mp4Preset::Original);
+        let orig = legacy_cfg.streaming.mp4.resolve_profile();
+        assert!(!orig.reencode_video);
+        assert_eq!(orig.audio_bitrate, "256k");
+        assert_eq!(orig.max_height, None);
+        assert!(orig.faststart);
+
+        let balanced_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [streaming]
+            download_format = "MP4"
+            ffmpeg_path = "C:/tools/ffmpeg.exe"
+            [streaming.mp4]
+            preset = "balanced"
+        "#;
+        let balanced_cfg: Configuration = toml::from_str::<ConfigurationTemplate>(balanced_toml)
+            .unwrap()
+            .into();
+        assert_eq!(balanced_cfg.streaming.download_format, DownloadFormat::Mp4);
+        assert_eq!(balanced_cfg.streaming.ffmpeg_path, "C:/tools/ffmpeg.exe");
+        let bal = balanced_cfg.streaming.mp4.resolve_profile();
+        assert!(bal.reencode_video);
+        assert_eq!(bal.crf, 23);
+        assert_eq!(bal.encoder_preset, "medium");
+        assert_eq!(bal.audio_bitrate, "192k");
+        assert_eq!(bal.max_height, None);
+        assert!(bal.faststart);
+
+        let compact_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [streaming]
+            download_format = "mp4"
+            [streaming.mp4]
+            preset = "compact"
+        "#;
+        let compact_cfg: Configuration = toml::from_str::<ConfigurationTemplate>(compact_toml)
+            .unwrap()
+            .into();
+        let cmp = compact_cfg.streaming.mp4.resolve_profile();
+        assert!(cmp.reencode_video);
+        assert_eq!(cmp.crf, 28);
+        assert_eq!(cmp.audio_bitrate, "128k");
+        assert_eq!(cmp.max_height, Some(720));
+    }
+
+    #[test]
+    fn test_mp4_streaming_config_overrides_clamping_and_fallbacks() {
+        let override_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [streaming]
+            download_format = "mp4"
+            [streaming.mp4]
+            preset = "original"
+            crf = 99
+            encoder_preset = "fast"
+            audio_bitrate = "256k"
+            max_height = 0
+            faststart = false
+        "#;
+        let cfg: Configuration = toml::from_str::<ConfigurationTemplate>(override_toml)
+            .unwrap()
+            .into();
+        let prof = cfg.streaming.mp4.resolve_profile();
+        assert!(prof.reencode_video);
+        assert_eq!(prof.crf, 51);
+        assert_eq!(prof.encoder_preset, "fast");
+        assert_eq!(prof.audio_bitrate, "256k");
+        assert_eq!(prof.max_height, None);
+        assert!(!prof.faststart);
+
+        let original_capped_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [streaming]
+            download_format = "mp4"
+            [streaming.mp4]
+            preset = "original"
+            max_height = 1080
+        "#;
+        let capped_cfg: Configuration = toml::from_str::<ConfigurationTemplate>(original_capped_toml)
+            .unwrap()
+            .into();
+        let capped_prof = capped_cfg.streaming.mp4.resolve_profile();
+        assert!(!capped_prof.reencode_video);
+        assert_eq!(capped_prof.max_height, Some(1080));
+
+        let invalid_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [streaming]
+            download_format = "avi"
+            [streaming.mp4]
+            preset = "turbo"
+            encoder_preset = "ludicrous"
+        "#;
+        let invalid_cfg: Configuration = toml::from_str::<ConfigurationTemplate>(invalid_toml)
+            .unwrap()
+            .into();
+        assert_eq!(invalid_cfg.streaming.download_format, DownloadFormat::Mp3);
+        assert_eq!(invalid_cfg.streaming.mp4.preset, Mp4Preset::Original);
+        assert_eq!(invalid_cfg.streaming.mp4.resolve_profile().encoder_preset, "medium");
+
+        let default_cfg: Configuration =
+            toml::from_str::<ConfigurationTemplate>(DEFAULT_CONFIGURATION_CONTENT)
+                .unwrap()
+                .into();
+        assert_eq!(default_cfg.streaming.download_format, DownloadFormat::Mp3);
+        assert_eq!(default_cfg.streaming.ffmpeg_path, "ffmpeg");
+        assert_eq!(default_cfg.streaming.mp4.preset, Mp4Preset::Original);
     }
 }
