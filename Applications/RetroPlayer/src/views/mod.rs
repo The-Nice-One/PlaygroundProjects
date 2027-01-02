@@ -30,7 +30,7 @@ pub struct ViewState<'a> {
     pub volume_bar: &'a mut VolumeBar,
     pub sound: &'a mut Option<PlaybackHandle>,
     pub player: &'a mut PlayerSession,
-    pub is_navigating_previous: &'a mut bool,
+    pub stop_reason: &'a mut crate::streaming::StopReason,
 
     // Log view specific
     pub log: &'a LogDisplay<'a>,

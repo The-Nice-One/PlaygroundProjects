@@ -814,6 +814,33 @@ pub fn process_mp4_with_ffmpeg(
 /// Writes artist/title/album and optional lyrics tags onto a downloaded file.
 const MP4_SOURCE_URL_MEAN: &str = "com.apple.iTunes";
 const MP4_SOURCE_URL_NAME: &str = "AudioSourceUrl";
+const MP4_MOOD_NAME: &str = "MOOD";
+const MP4_MBID_NAME: &str = "MusicBrainz Track Id";
+const ID3_MOOD_DESC: &str = "MOOD";
+const ID3_MBID_DESC: &str = "MusicBrainz Track Id";
+
+static FILE_TAG_WRITE_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackTagWritePayload {
+    pub genre: Option<String>,
+    pub mood: Option<String>,
+    pub recording_mbid: Option<String>,
+}
+
+impl TrackTagWritePayload {
+    pub fn is_empty(&self) -> bool {
+        self.genre.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self.mood.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self
+                .recording_mbid
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+    }
+}
 
 #[derive(Clone)]
 struct Mp4AtomSpan {
@@ -1047,6 +1074,129 @@ pub fn read_audio_source_url(path: &Path, tagged_file: &lofty::file::TaggedFile)
     None
 }
 
+fn normalize_id3_picture_descriptions(id3: &mut lofty::id3::v2::Id3v2Tag) {
+    let apic_id = lofty::id3::v2::FrameId::Valid(std::borrow::Cow::Borrowed("APIC"));
+    let frames: Vec<_> = id3.remove(&apic_id).collect();
+    for mut frame in frames {
+        if let lofty::id3::v2::Frame::Picture(ref mut attached) = frame
+            && attached.picture.description().is_none()
+        {
+            attached.picture.set_description(Some(String::new()));
+        }
+        let _ = id3.insert(frame);
+    }
+}
+
+fn apply_id3v2_metadata_fields(
+    id3: &mut lofty::id3::v2::Id3v2Tag,
+    payload: &TrackTagWritePayload,
+    overwrite: bool,
+) -> bool {
+    use lofty::tag::Accessor;
+    let mut changed = false;
+
+    if let Some(genre) = payload.genre.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let has_genre = id3.genre().map(|g| !g.trim().is_empty()).unwrap_or(false);
+        if overwrite || !has_genre {
+            id3.set_genre(genre.to_string());
+            changed = true;
+        }
+    }
+
+    if let Some(mood) = payload.mood.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let has_mood = id3
+            .get_user_text(ID3_MOOD_DESC)
+            .map(|m| !m.trim().is_empty())
+            .unwrap_or(false);
+        if overwrite || !has_mood {
+            id3.insert_user_text(ID3_MOOD_DESC.to_string(), mood.to_string());
+            changed = true;
+        }
+    }
+
+    if let Some(mbid) = payload
+        .recording_mbid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let has_mbid = id3
+            .get_user_text(ID3_MBID_DESC)
+            .map(|m| !m.trim().is_empty())
+            .unwrap_or(false);
+        if overwrite || !has_mbid {
+            id3.insert_user_text(ID3_MBID_DESC.to_string(), mbid.to_string());
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+fn apply_mp4_metadata_fields(
+    ilst: &mut lofty::mp4::Ilst,
+    payload: &TrackTagWritePayload,
+    overwrite: bool,
+) -> bool {
+    use lofty::mp4::{Atom, AtomData, AtomIdent};
+    use lofty::tag::Accessor;
+    let mut changed = false;
+
+    if let Some(genre) = payload.genre.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let has_genre = ilst.genre().map(|g| !g.trim().is_empty()).unwrap_or(false);
+        if overwrite || !has_genre {
+            ilst.set_genre(genre.to_string());
+            changed = true;
+        }
+    }
+
+    let mood_ident = AtomIdent::Freeform {
+        mean: std::borrow::Cow::Borrowed(MP4_SOURCE_URL_MEAN),
+        name: std::borrow::Cow::Borrowed(MP4_MOOD_NAME),
+    };
+    if let Some(mood) = payload.mood.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let has_mood = ilst
+            .get(&mood_ident)
+            .map(|a| {
+                a.data().any(|d| {
+                    matches!(d, AtomData::UTF8(s) | AtomData::UTF16(s) if !s.trim().is_empty())
+                })
+            })
+            .unwrap_or(false);
+        if overwrite || !has_mood {
+            ilst.replace_atom(Atom::new(mood_ident, AtomData::UTF8(mood.to_string())));
+            changed = true;
+        }
+    }
+
+    let mbid_ident = AtomIdent::Freeform {
+        mean: std::borrow::Cow::Borrowed(MP4_SOURCE_URL_MEAN),
+        name: std::borrow::Cow::Borrowed(MP4_MBID_NAME),
+    };
+    if let Some(mbid) = payload
+        .recording_mbid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let has_mbid = ilst
+            .get(&mbid_ident)
+            .map(|a| {
+                a.data().any(|d| {
+                    matches!(d, AtomData::UTF8(s) | AtomData::UTF16(s) if !s.trim().is_empty())
+                })
+            })
+            .unwrap_or(false);
+        if overwrite || !has_mbid {
+            ilst.replace_atom(Atom::new(mbid_ident, AtomData::UTF8(mbid.to_string())));
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+#[allow(dead_code)]
 pub fn tag_file(
     path: &Path,
     artists: &[String],
@@ -1055,12 +1205,35 @@ pub fn tag_file(
     url: &str,
     lyrics: Option<&str>,
 ) -> anyhow::Result<()> {
+    tag_file_with_metadata(
+        path,
+        artists,
+        title,
+        album,
+        url,
+        lyrics,
+        &TrackTagWritePayload::default(),
+    )
+}
+
+pub fn tag_file_with_metadata(
+    path: &Path,
+    artists: &[String],
+    title: &str,
+    album: Option<&str>,
+    url: &str,
+    lyrics: Option<&str>,
+    extra: &TrackTagWritePayload,
+) -> anyhow::Result<()> {
     use lofty::config::{ParseOptions, WriteOptions};
     use lofty::file::{AudioFile, FileType, TaggedFileExt};
     use lofty::mp4::{Atom, AtomData, AtomIdent, Mp4File};
+    use lofty::mpeg::MpegFile;
     use lofty::picture::{MimeType, Picture, PictureType};
     use lofty::probe::Probe;
     use lofty::tag::{Accessor, ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
+
+    let _guard = FILE_TAG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut tagged_file = Probe::open(path)?.read()?;
     let artist_str = if artists.is_empty() {
@@ -1095,6 +1268,7 @@ pub fn tag_file(
                 AtomData::UTF8(lyr.to_string()),
             ));
         }
+        apply_mp4_metadata_fields(&mut ilst, extra, true);
         if thumb_path.exists() {
             if let Ok(pic_data) = std::fs::read(&thumb_path) {
                 let pic = Picture::new_unchecked(
@@ -1112,6 +1286,7 @@ pub fn tag_file(
         return Ok(());
     }
 
+    let is_mpeg = tagged_file.file_type() == FileType::Mpeg;
     let tag_type = tagged_file.primary_tag_type();
 
     if tagged_file.primary_tag().is_none() {
@@ -1124,6 +1299,29 @@ pub fn tag_file(
     tag.set_artist(artist_str);
     tag.set_title(title.to_string());
     tag.set_album(album_str);
+
+    if let Some(genre) = extra.genre.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        tag.set_genre(genre.to_string());
+    }
+    if !is_mpeg {
+        if let Some(mood) = extra.mood.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            tag.insert(TagItem::new(
+                ItemKey::Mood,
+                ItemValue::Text(mood.to_string()),
+            ));
+        }
+        if let Some(mbid) = extra
+            .recording_mbid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tag.insert(TagItem::new(
+                ItemKey::MusicBrainzRecordingId,
+                ItemValue::Text(mbid.to_string()),
+            ));
+        }
+    }
 
     tag.insert(TagItem::new(
         ItemKey::AudioSourceUrl,
@@ -1155,6 +1353,33 @@ pub fn tag_file(
         write_options.use_id3v23(true);
     }
     tag.save_to_path(path, write_options)?;
+
+    if is_mpeg
+        && (extra
+            .mood
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
+            || extra
+                .recording_mbid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some())
+    {
+        let mut mp3_file = {
+            let mut file = std::fs::File::open(path)?;
+            MpegFile::read_from(&mut file, ParseOptions::new().read_properties(false))?
+        };
+        let mut id3 = mp3_file.remove_id3v2().unwrap_or_default();
+        if apply_id3v2_metadata_fields(&mut id3, extra, true) {
+            normalize_id3_picture_descriptions(&mut id3);
+            let mut opts = WriteOptions::new();
+            opts.use_id3v23(true);
+            id3.save_to_path(path, opts)?;
+        }
+    }
     Ok(())
 }
 
@@ -1266,7 +1491,9 @@ pub fn read_track_metadata(path: &Path) -> TrackFileMetadata {
 
 /// Reads normalized genre and mood tags embedded in a single local audio/MP4 file.
 pub fn read_track_genre_and_mood(path: &Path) -> Vec<String> {
-    use lofty::file::TaggedFileExt;
+    use lofty::config::ParseOptions;
+    use lofty::file::{AudioFile, FileType, TaggedFileExt};
+    use lofty::mpeg::MpegFile;
     use lofty::probe::Probe;
     use lofty::tag::ItemKey;
 
@@ -1276,28 +1503,194 @@ pub fn read_track_genre_and_mood(path: &Path) -> Vec<String> {
     let Ok(tagged_file) = probe.read() else {
         return Vec::new();
     };
-    let Some(tag) = tagged_file.primary_tag().or_else(|| tagged_file.first_tag()) else {
-        return Vec::new();
-    };
 
     let mut raw = Vec::new();
-    for g in tag.get_strings(&ItemKey::Genre) {
-        for part in g.split([',', ';', '/']) {
+    let push_split = |text: &str, out: &mut Vec<String>| {
+        for part in text.split([',', ';', '/']) {
             let trimmed = part.trim();
             if !trimmed.is_empty() {
-                raw.push(trimmed.to_string());
+                out.push(trimmed.to_string());
             }
         }
-    }
-    for m in tag.get_strings(&ItemKey::Mood) {
-        for part in m.split([',', ';', '/']) {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                raw.push(trimmed.to_string());
-            }
+    };
+
+    if let Some(tag) = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag())
+    {
+        for g in tag.get_strings(&ItemKey::Genre) {
+            push_split(g, &mut raw);
+        }
+        for m in tag.get_strings(&ItemKey::Mood) {
+            push_split(m, &mut raw);
         }
     }
+
+    if tagged_file.file_type() == FileType::Mpeg
+        && let Ok(mut file) = std::fs::File::open(path)
+        && let Ok(mp3) = MpegFile::read_from(&mut file, ParseOptions::new().read_properties(false))
+        && let Some(id3) = mp3.id3v2()
+    {
+        if let Some(genres) = id3.genres() {
+            for g in genres {
+                push_split(g, &mut raw);
+            }
+        }
+        if let Some(mood) = id3.get_user_text(ID3_MOOD_DESC) {
+            push_split(mood, &mut raw);
+        }
+    }
+
     super::tags::normalize_tag_list(&raw)
+}
+
+pub fn read_track_recording_mbid(path: &Path) -> Option<String> {
+    use lofty::config::ParseOptions;
+    use lofty::file::{AudioFile, FileType, TaggedFileExt};
+    use lofty::mp4::{AtomData, AtomIdent, Mp4File};
+    use lofty::mpeg::MpegFile;
+    use lofty::probe::Probe;
+    use lofty::tag::ItemKey;
+
+    let tagged_file = Probe::open(path).ok()?.read().ok()?;
+    if let Some(tag) = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag())
+        && let Some(mbid) = tag
+            .get_strings(&ItemKey::MusicBrainzRecordingId)
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+    {
+        return Some(mbid.to_string());
+    }
+
+    match tagged_file.file_type() {
+        FileType::Mp4 => {
+            let mut file = std::fs::File::open(path).ok()?;
+            let mp4 =
+                Mp4File::read_from(&mut file, ParseOptions::new().read_properties(false)).ok()?;
+            let ilst = mp4.ilst()?;
+            let ident = AtomIdent::Freeform {
+                mean: std::borrow::Cow::Borrowed(MP4_SOURCE_URL_MEAN),
+                name: std::borrow::Cow::Borrowed(MP4_MBID_NAME),
+            };
+            let atom = ilst.get(&ident)?;
+            atom.data().find_map(|d| match d {
+                AtomData::UTF8(s) | AtomData::UTF16(s) if !s.trim().is_empty() => {
+                    Some(s.trim().to_string())
+                }
+                _ => None,
+            })
+        }
+        FileType::Mpeg => {
+            let mut file = std::fs::File::open(path).ok()?;
+            let mp3 =
+                MpegFile::read_from(&mut file, ParseOptions::new().read_properties(false)).ok()?;
+            let id3 = mp3.id3v2()?;
+            id3.get_user_text(ID3_MBID_DESC)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        }
+        _ => None,
+    }
+}
+
+pub fn embed_tags_only(path: &Path, payload: &TrackTagWritePayload) -> anyhow::Result<bool> {
+    use lofty::config::{ParseOptions, WriteOptions};
+    use lofty::file::{AudioFile, FileType, TaggedFileExt};
+    use lofty::mp4::Mp4File;
+    use lofty::mpeg::MpegFile;
+    use lofty::probe::Probe;
+    use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
+
+    if payload.is_empty() {
+        return Ok(false);
+    }
+
+    let _guard = FILE_TAG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tagged_file = Probe::open(path)?.read()?;
+    match tagged_file.file_type() {
+        FileType::Mp4 => {
+            drop(tagged_file);
+            ensure_mp4_meta_for_faststart(path)?;
+            let mut mp4_file = {
+                let mut file = std::fs::File::open(path)?;
+                Mp4File::read_from(&mut file, ParseOptions::new().read_properties(false))?
+            };
+            let mut ilst = mp4_file.remove_ilst().unwrap_or_default();
+            if !apply_mp4_metadata_fields(&mut ilst, payload, false) {
+                return Ok(false);
+            }
+            ilst.save_to_path(path, WriteOptions::default())?;
+            Ok(true)
+        }
+        FileType::Mpeg => {
+            drop(tagged_file);
+            let mut mp3_file = {
+                let mut file = std::fs::File::open(path)?;
+                MpegFile::read_from(&mut file, ParseOptions::new().read_properties(false))?
+            };
+            let mut id3 = mp3_file.remove_id3v2().unwrap_or_default();
+            if !apply_id3v2_metadata_fields(&mut id3, payload, false) {
+                return Ok(false);
+            }
+            normalize_id3_picture_descriptions(&mut id3);
+            let mut write_options = WriteOptions::new();
+            write_options.use_id3v23(true);
+            id3.save_to_path(path, write_options)?;
+            Ok(true)
+        }
+        _ => {
+            let tag_type = tagged_file.primary_tag_type();
+            if matches!(tag_type, TagType::Id3v1 | TagType::RiffInfo | TagType::AiffText) {
+                return Ok(false);
+            }
+            if tagged_file.primary_tag().is_none() {
+                tagged_file.insert_tag(Tag::new(tag_type));
+            }
+            let tag = tagged_file
+                .primary_tag_mut()
+                .ok_or_else(|| anyhow::anyhow!("missing primary tag container"))?;
+            let mut changed = false;
+            if let Some(genre) = payload.genre.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && tag.get_strings(&ItemKey::Genre).next().is_none()
+            {
+                tag.insert(TagItem::new(
+                    ItemKey::Genre,
+                    ItemValue::Text(genre.to_string()),
+                ));
+                changed = true;
+            }
+            if let Some(mood) = payload.mood.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && tag.get_strings(&ItemKey::Mood).next().is_none()
+            {
+                tag.insert(TagItem::new(
+                    ItemKey::Mood,
+                    ItemValue::Text(mood.to_string()),
+                ));
+                changed = true;
+            }
+            if let Some(mbid) = payload
+                .recording_mbid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && tag.get_strings(&ItemKey::MusicBrainzRecordingId).next().is_none()
+            {
+                tag.insert(TagItem::new(
+                    ItemKey::MusicBrainzRecordingId,
+                    ItemValue::Text(mbid.to_string()),
+                ));
+                changed = true;
+            }
+            if !changed {
+                return Ok(false);
+            }
+            tagged_file.save_to_path(path, WriteOptions::default())?;
+            Ok(true)
+        }
+    }
 }
 
 pub fn embed_lyrics_only(path: &Path, lyrics_content: &str) -> anyhow::Result<()> {
@@ -1306,6 +1699,7 @@ pub fn embed_lyrics_only(path: &Path, lyrics_content: &str) -> anyhow::Result<()
     use lofty::probe::Probe;
     use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 
+    let _guard = FILE_TAG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut tagged_file = Probe::open(path)?.read()?;
     if tagged_file.file_type() == FileType::Mp4 {
         drop(tagged_file);
@@ -1936,6 +2330,150 @@ mod tests {
 
         let tags = read_track_genre_and_mood(&mp4);
         assert_eq!(tags, vec!["synthwave".to_string(), "nocturnal".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_mp3_tag_file_writes_genre_txxx_mood_and_mbid_surviving_id3v23_and_lyrics_embed() {
+        let root = std::env::temp_dir().join(format!(
+            "retro_test_mp3_genre_mood_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mp3 = root.join("Track.mp3");
+        write_minimal_mp3(&mp3);
+
+        let payload = TrackTagWritePayload {
+            genre: Some("Synthwave, Electronic".to_string()),
+            mood: Some("Dreamy, Nostalgic".to_string()),
+            recording_mbid: Some("11111111-2222-3333-4444-555555555555".to_string()),
+        };
+
+        tag_file_with_metadata(
+            &mp3,
+            &["Kavinsky".to_string()],
+            "Nightcall",
+            Some("OutRun"),
+            "https://music.youtube.com/watch?v=test",
+            None,
+            &payload,
+        )
+        .unwrap();
+
+        let tags = read_track_genre_and_mood(&mp3);
+        assert!(tags.contains(&"synthwave".to_string()), "got {:?}", tags);
+        assert!(tags.contains(&"electronic".to_string()), "got {:?}", tags);
+        assert!(tags.contains(&"dreamy".to_string()), "got {:?}", tags);
+        assert!(tags.contains(&"nostalgic".to_string()), "got {:?}", tags);
+        assert_eq!(
+            read_track_recording_mbid(&mp3).as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+
+        // Embedding lyrics later must preserve Genre, TXXX:MOOD, and MBID cleanly.
+        embed_lyrics_only(&mp3, "[00:01.00] Midnight drive").unwrap();
+        let tags_after = read_track_genre_and_mood(&mp3);
+        assert!(tags_after.contains(&"synthwave".to_string()));
+        assert!(tags_after.contains(&"dreamy".to_string()));
+        assert_eq!(
+            read_track_recording_mbid(&mp3).as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_embed_tags_only_is_non_destructive_on_mp3_and_mp4() {
+        let root = std::env::temp_dir().join(format!(
+            "retro_test_embed_tags_nondestructive_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // MP4: write user Genre first, leave Mood empty, embed cover + lyrics + artist/title.
+        let mp4 = root.join("Song.mp4");
+        crate::playback::write_minimal_mp4(&mp4).unwrap();
+        tag_file_with_metadata(
+            &mp4,
+            &["Daft Punk".to_string()],
+            "Veridis Quo",
+            Some("Discovery"),
+            "https://music.youtube.com/watch?v=vq",
+            Some("[00:02.00] Test lyrics"),
+            &TrackTagWritePayload {
+                genre: Some("French House".to_string()),
+                mood: None,
+                recording_mbid: None,
+            },
+        )
+        .unwrap();
+
+        let modified = embed_tags_only(
+            &mp4,
+            &TrackTagWritePayload {
+                genre: Some("Electronic, Synthpop".to_string()),
+                mood: Some("Dreamy".to_string()),
+                recording_mbid: Some("mbid-mp4-1".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(modified);
+
+        let tags = read_track_genre_and_mood(&mp4);
+        assert!(tags.contains(&"french house".to_string()), "got {:?}", tags);
+        assert!(tags.contains(&"dreamy".to_string()), "got {:?}", tags);
+        assert!(!tags.contains(&"synthpop".to_string()), "got {:?}", tags);
+        assert_eq!(read_track_recording_mbid(&mp4).as_deref(), Some("mbid-mp4-1"));
+
+        let second = embed_tags_only(
+            &mp4,
+            &TrackTagWritePayload {
+                genre: Some("Other".to_string()),
+                mood: Some("Dark".to_string()),
+                recording_mbid: Some("mbid-mp4-2".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(!second);
+
+        // MP3: pre-populate artist/title/Genre, then embed missing Mood only.
+        let mp3 = root.join("Song.mp3");
+        write_minimal_mp3(&mp3);
+        tag_file_with_metadata(
+            &mp3,
+            &["Daft Punk".to_string()],
+            "Veridis Quo",
+            None,
+            "https://music.youtube.com/watch?v=vq",
+            None,
+            &TrackTagWritePayload {
+                genre: Some("Custom Genre".to_string()),
+                mood: None,
+                recording_mbid: None,
+            },
+        )
+        .unwrap();
+
+        let mp3_mod = embed_tags_only(
+            &mp3,
+            &TrackTagWritePayload {
+                genre: Some("Ignored Overwrite".to_string()),
+                mood: Some("Calm".to_string()),
+                recording_mbid: Some("mbid-mp3-1".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(mp3_mod);
+        let mp3_tags = read_track_genre_and_mood(&mp3);
+        assert!(mp3_tags.contains(&"custom genre".to_string()), "got {:?}", mp3_tags);
+        assert!(mp3_tags.contains(&"calm".to_string()), "got {:?}", mp3_tags);
+        assert!(!mp3_tags.contains(&"ignored overwrite".to_string()));
+        assert_eq!(read_track_recording_mbid(&mp3).as_deref(), Some("mbid-mp3-1"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

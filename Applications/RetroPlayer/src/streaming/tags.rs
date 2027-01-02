@@ -315,6 +315,124 @@ impl TagProfile {
     }
 }
 
+const MOOD_TAGS: &[&str] = &[
+    "aggressive",
+    "ambient",
+    "angry",
+    "atmospheric",
+    "bittersweet",
+    "brooding",
+    "calm",
+    "cheerful",
+    "chill",
+    "cinematic",
+    "dark",
+    "dreamy",
+    "energetic",
+    "epic",
+    "ethereal",
+    "euphoric",
+    "funky",
+    "gloomy",
+    "groovy",
+    "happy",
+    "haunting",
+    "hypnotic",
+    "intense",
+    "introspective",
+    "lively",
+    "meditative",
+    "melancholic",
+    "melancholy",
+    "mellow",
+    "moody",
+    "mysterious",
+    "nostalgic",
+    "party",
+    "peaceful",
+    "playful",
+    "relaxing",
+    "romantic",
+    "sad",
+    "sensual",
+    "sentimental",
+    "sleep",
+    "somber",
+    "soothing",
+    "study",
+    "sunny",
+    "trippy",
+    "upbeat",
+    "uplifting",
+    "warm",
+];
+
+pub fn is_mood_tag(tag: &str) -> bool {
+    let Some(norm) = normalize_tag(tag) else {
+        return false;
+    };
+    MOOD_TAGS.contains(&norm.as_str())
+}
+
+fn format_tag_display(norm_tag: &str) -> String {
+    match norm_tag {
+        "rnb" => "R&B".to_string(),
+        "dnb" => "DnB".to_string(),
+        "hiphop" => "Hip Hop".to_string(),
+        "triphop" => "Trip Hop".to_string(),
+        "lofi" => "Lo-Fi".to_string(),
+        "kpop" => "K-Pop".to_string(),
+        "jpop" => "J-Pop".to_string(),
+        "jrock" => "J-Rock".to_string(),
+        "edm" => "EDM".to_string(),
+        "idm" => "IDM".to_string(),
+        other => other
+            .split_whitespace()
+            .map(|word| {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => {
+                        let mut out = String::new();
+                        out.extend(first.to_uppercase());
+                        out.push_str(chars.as_str());
+                        out
+                    }
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+/// Extracts up to top 2 genre tags and top 2 mood tags in readable Title Case.
+/// Returns `None` for a category if no matching tags exist rather than guessing.
+pub fn split_genre_and_mood(profile: &TagProfile) -> (Option<String>, Option<String>) {
+    let mut genres: Vec<String> = Vec::with_capacity(2);
+    let mut moods: Vec<String> = Vec::with_capacity(2);
+
+    for (tag, weight) in profile.to_sorted_pairs() {
+        if weight <= 0.0 {
+            continue;
+        }
+        let formatted = format_tag_display(&tag);
+        if is_mood_tag(&tag) {
+            if moods.len() < 2 && !moods.contains(&formatted) {
+                moods.push(formatted);
+            }
+        } else if genres.len() < 2 && !genres.contains(&formatted) {
+            genres.push(formatted);
+        }
+        if genres.len() >= 2 && moods.len() >= 2 {
+            break;
+        }
+    }
+
+    let genre_str = (!genres.is_empty()).then(|| genres.join(", "));
+    let mood_str = (!moods.is_empty()).then(|| moods.join(", "));
+    (genre_str, mood_str)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +494,30 @@ mod tests {
 
         let house_vars = expand_tag_query_variants("French House");
         assert_eq!(house_vars, vec!["french house".to_string()]);
+    }
+
+    #[test]
+    fn test_split_genre_and_mood_separates_and_formats() {
+        let profile = TagProfile::from_weighted_pairs(&[
+            ("synthwave".to_string(), 1.0),
+            ("dreamy".to_string(), 0.9),
+            ("electronic".to_string(), 0.8),
+            ("nostalgic".to_string(), 0.7),
+            ("indie rock".to_string(), 0.6),
+            ("upbeat".to_string(), 0.4),
+        ]);
+        let (genre, mood) = split_genre_and_mood(&profile);
+        assert_eq!(genre.as_deref(), Some("Synthwave, Electronic"));
+        assert_eq!(mood.as_deref(), Some("Dreamy, Nostalgic"));
+
+        let genre_only = TagProfile::from_weighted_pairs(&[
+            ("rnb".to_string(), 1.0),
+            ("hiphop".to_string(), 0.9),
+        ]);
+        let (g2, m2) = split_genre_and_mood(&genre_only);
+        assert_eq!(g2.as_deref(), Some("R&B, Hip Hop"));
+        assert_eq!(m2, None);
+
+        assert_eq!(split_genre_and_mood(&TagProfile::default()), (None, None));
     }
 }

@@ -1,4 +1,5 @@
 use rand::Rng;
+use std::collections::{HashMap, HashSet};
 
 use super::guidelines::{GuidelineStrictness, PlaylistGuidelines};
 use super::recommend::{RecommendedTrack, artists_match, deaccent_char, normalize_artist_name};
@@ -30,6 +31,9 @@ pub struct ScoringContext {
     pub recent_artists: Vec<String>,
     pub seed_artists: Vec<String>,
     pub guidelines: PlaylistGuidelines,
+    pub artist_feedback_bias: HashMap<String, f32>,
+    pub tag_feedback_bias: HashMap<String, f32>,
+    pub skipped_track_keys: HashSet<String>,
 }
 
 pub fn is_track_allowed(
@@ -160,6 +164,45 @@ pub fn score_candidate(track: &RecommendedTrack, ctx: &ScoringContext) -> f32 {
         }
     }
 
+    let artist_bias = if ctx.artist_feedback_bias.is_empty() {
+        0.0
+    } else {
+        let mut min_neg: Option<f32> = None;
+        let mut max_pos: Option<f32> = None;
+        for a in &track.artists {
+            let norm = normalize_artist_name(a);
+            if let Some(&b) = ctx.artist_feedback_bias.get(&norm) {
+                if b < 0.0 {
+                    min_neg = Some(min_neg.map_or(b, |m| m.min(b)));
+                } else {
+                    max_pos = Some(max_pos.map_or(b, |m| m.max(b)));
+                }
+            }
+        }
+        min_neg.or(max_pos).unwrap_or(0.0)
+    };
+    let artist_mult = (1.0 + artist_bias).clamp(0.25, 1.35);
+
+    let tag_bias = if ctx.tag_feedback_bias.is_empty() {
+        0.0
+    } else {
+        let mut weighted_sum = 0.0f32;
+        let mut weight_total = 0.0f32;
+        for (tag, w) in cand_profile.to_sorted_pairs() {
+            if let Some(&b) = ctx.tag_feedback_bias.get(&tag) {
+                weighted_sum += b * w;
+                weight_total += w;
+            }
+        }
+        if weight_total > 0.0 {
+            weighted_sum / weight_total
+        } else {
+            0.0
+        }
+    };
+    let tag_mult = (1.0 + tag_bias).clamp(0.35, 1.35);
+    score *= artist_mult * tag_mult;
+
     score.max(0.0001)
 }
 
@@ -196,7 +239,12 @@ pub fn rank_candidates_for_ui(
     let mut eligible: Vec<(usize, f32)> = pool
         .iter()
         .enumerate()
-        .filter(|(_, t)| is_track_allowed(t, &ctx.guidelines, library_artists))
+        .filter(|(_, t)| {
+            is_track_allowed(t, &ctx.guidelines, library_artists)
+                && !ctx
+                    .skipped_track_keys
+                    .contains(&canonical_track_key(&t.artists, &t.title))
+        })
         .map(|(i, t)| (i, score_candidate(t, ctx)))
         .collect();
 
@@ -283,5 +331,43 @@ mod tests {
         let s_recent = score_candidate(&recent_ambient, &ctx);
         assert!(s_ambient > s_edm);
         assert!(s_ambient > s_recent * 3.0);
+    }
+
+    #[test]
+    fn test_score_candidate_applies_feedback_multipliers_without_overriding_strict_rules() {
+        let track_good =
+            track_with_tags("Liked Artist", "Song A", &[("synthwave", 1.0)], Some("m1"));
+        let track_bad = track_with_tags(
+            "Disliked Artist",
+            "Song B",
+            &[("synthwave", 1.0), ("pop", 0.9)],
+            Some("m2"),
+        );
+
+        let mut ctx = ScoringContext {
+            playlist_profile: TagProfile::from_raw_names(&["synthwave".into()], 1.0),
+            guidelines: PlaylistGuidelines {
+                allow_genres: vec!["synthwave".to_string()],
+                strictness: GuidelineStrictness::StrictRestrictions,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        ctx.artist_feedback_bias
+            .insert("liked artist".to_string(), 0.25);
+        ctx.artist_feedback_bias
+            .insert("disliked artist".to_string(), -0.60);
+        ctx.tag_feedback_bias.insert("pop".to_string(), -0.50);
+        ctx.skipped_track_keys
+            .insert(canonical_track_key(&["Blocked".to_string()], "Skip Me"));
+
+        let s_good = score_candidate(&track_good, &ctx);
+        let s_bad = score_candidate(&track_bad, &ctx);
+        assert!(s_good > s_bad * 1.5);
+
+        let skipped = track_with_tags("Blocked", "Skip Me", &[("synthwave", 1.0)], Some("m3"));
+        let ranked = rank_candidates_for_ui(&[skipped, track_good.clone()], &ctx, &[], 5);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].title, "Song A");
     }
 }

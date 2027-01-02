@@ -39,6 +39,7 @@ impl View<ViewState<'_>> for LogView {
             state.song_list,
             state.sound,
             state.control_panel,
+            state.stop_reason,
         );
     }
 

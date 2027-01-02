@@ -41,7 +41,7 @@ impl View<ViewState<'_>> for ControlView {
             state.sound,
             state.song_list,
             state.control_panel,
-            state.is_navigating_previous,
+            state.stop_reason,
         );
         handle_playlist_controls(
             state.playlist_dropdown,
@@ -52,6 +52,7 @@ impl View<ViewState<'_>> for ControlView {
             state.song_list,
             state.sound,
             state.control_panel,
+            state.stop_reason,
         );
 
         if state.volume_bar.get_state().unwrap_or(State::Disabled) == State::Hovered {

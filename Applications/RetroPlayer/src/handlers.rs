@@ -94,7 +94,7 @@ pub fn handle_audio_controls(
     sound: &mut Option<PlaybackHandle>,
     song_list: &mut Grid,
     control_panel: &mut Text,
-    is_navigating_previous: &mut bool,
+    stop_reason: &mut crate::streaming::StopReason,
 ) {
     if audio_controls.get_state().unwrap_or(State::Disabled) == State::Hovered {
         control_panel
@@ -139,7 +139,7 @@ pub fn handle_audio_controls(
         && sound.is_some()
     {
         player.previous();
-        *is_navigating_previous = true;
+        *stop_reason = crate::streaming::StopReason::Previous;
         sound.as_mut().unwrap().stop(Tween::default());
     }
 
@@ -182,6 +182,10 @@ pub fn handle_audio_controls(
         == State::Active
         && sound.is_some()
     {
+        let pos_ms = (sound.as_ref().unwrap().position().max(0.0) * 1000.0) as u64;
+        *stop_reason = crate::streaming::StopReason::Skipped {
+            position_ms: pos_ms,
+        };
         sound.as_mut().unwrap().stop(Tween::default());
     }
 
@@ -207,6 +211,103 @@ pub fn artist_profile_cache_path() -> PathBuf {
     PROJECT_DIRECTORY
         .data_dir()
         .join(crate::streaming::recommend::ARTIST_PROFILE_CACHE_FILE)
+}
+
+pub fn track_metadata_cache_path() -> PathBuf {
+    PROJECT_DIRECTORY
+        .data_dir()
+        .join(crate::streaming::TRACK_METADATA_CACHE_FILE)
+}
+
+pub fn hydrate_playlist_metadata(
+    player: &PlayerSession,
+    streaming: &mut StreamingSession,
+    coordinator: &mut crate::streaming::StreamingCoordinator,
+    track_cache_path: &std::path::Path,
+) {
+    let (profile, updates) =
+        crate::streaming::scan_cached_playlist_profiles(&player.songs, track_cache_path);
+    if !profile.is_empty() {
+        coordinator.add_local_track_profile(&profile, 0.75);
+    }
+    for u in updates {
+        streaming.register_track_context(
+            u.song_key,
+            crate::streaming::session::TrackContext {
+                recording_mbid: u.recording_mbid,
+                artists: u.artists,
+                tag_profile: u.profile,
+            },
+        );
+    }
+}
+
+pub fn trigger_metadata_backfill(
+    streaming: &mut StreamingSession,
+    player: &PlayerSession,
+    playlist_dir: Option<&str>,
+    force_index_only: bool,
+) {
+    let cfg = configuration!().streaming.clone();
+    if !cfg.enabled {
+        return;
+    }
+    let meta = &cfg.metadata;
+    let mode = if meta.backfill_missing {
+        Some(crate::streaming::MetadataBackfillMode::IndexAndEmbed)
+    } else if (cfg.streaming_mode || force_index_only) && meta.index_on_streaming {
+        Some(crate::streaming::MetadataBackfillMode::IndexOnly)
+    } else {
+        None
+    };
+    let Some(mode) = mode else {
+        return;
+    };
+
+    let mut targets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (song_key, path_str) in &player.songs {
+        let p = PathBuf::from(path_str);
+        if seen.insert(p.clone()) {
+            targets.push(crate::streaming::BackfillTarget {
+                song_key: song_key.clone(),
+                path: p,
+            });
+        }
+    }
+    if meta.backfill_missing
+        && meta.backfill_recommendations
+        && let Some(dir) = playlist_dir.filter(|d| !d.is_empty())
+    {
+        let rec_dir = PathBuf::from(dir).join("recommendations");
+        if let Ok(entries) = std::fs::read_dir(&rec_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| !n.starts_with('.') && crate::player::is_allowed_audio_file(n))
+                        .unwrap_or(false)
+                    && seen.insert(p.clone())
+                {
+                    let song_key = p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    targets.push(crate::streaming::BackfillTarget { song_key, path: p });
+                }
+            }
+        }
+    }
+
+    streaming.start_metadata_backfill(
+        targets,
+        mode,
+        meta.embed_in_audio,
+        meta.backfill_cooldown_hours,
+        track_metadata_cache_path(),
+        artist_profile_cache_path(),
+    );
 }
 
 pub fn apply_playlist_guidelines(
@@ -259,7 +360,7 @@ pub fn build_scoring_context(
     let current_track_profile =
         streaming.active_track_profile(cur_key, cur_path, profile_cache_path);
 
-    crate::streaming::scoring::ScoringContext {
+    let mut ctx = crate::streaming::scoring::ScoringContext {
         playlist_profile: coordinator.playlist_profile.clone(),
         current_track_profile,
         current_artists,
@@ -267,7 +368,10 @@ pub fn build_scoring_context(
         recent_artists: coordinator.recent_artists_slice(),
         seed_artists: coordinator.seed_artists.clone(),
         guidelines: coordinator.guidelines.clone(),
-    }
+        ..Default::default()
+    };
+    coordinator.populate_scoring_feedback(&mut ctx);
+    ctx
 }
 
 pub fn trigger_recommendation_refresh(
@@ -505,6 +609,12 @@ pub fn handle_streaming_controls(
                         player,
                         crate::streaming::RefreshMode::UiAndPool,
                     );
+                    trigger_metadata_backfill(
+                        streaming,
+                        player,
+                        playlist_dropdown.current_path(),
+                        true,
+                    );
                 }
             } else if let Some(track) = streaming.recommendations.get(i).cloned() {
                 let config = configuration!();
@@ -518,7 +628,11 @@ pub fn handle_streaming_controls(
                     PathBuf::from(&config.streaming.download_directory)
                 };
                 let download_options =
-                    crate::streaming::DownloadOptions::from_streaming(&config.streaming);
+                    crate::streaming::DownloadOptions::from_streaming(&config.streaming)
+                        .with_cache_paths(
+                            track_metadata_cache_path(),
+                            artist_profile_cache_path(),
+                        );
                 let lyrics_config = config.lyrics.clone();
                 drop(config);
 
@@ -560,6 +674,7 @@ pub fn handle_playlist_controls(
     song_list: &mut Grid,
     sound: &mut Option<PlaybackHandle>,
     control_panel: &mut Text,
+    stop_reason: &mut crate::streaming::StopReason,
 ) {
     if playlist_dropdown.get_state().unwrap_or(State::Disabled) == State::Hovered {
         control_panel.text.default("Playlist Controls - Switch   ");
@@ -581,9 +696,11 @@ pub fn handle_playlist_controls(
         return;
     };
 
+    *stop_reason = crate::streaming::StopReason::PlaylistSwitch;
     if let Some(current_sound) = sound.as_mut() {
         current_sound.stop(Tween::default());
     }
+    *sound = None;
 
     player.set_preferred_extension(Some(
         configuration!().streaming.download_format.extension(),
@@ -591,6 +708,14 @@ pub fn handle_playlist_controls(
     player.load_playlist(&path);
     streaming.invalidate_and_clear_for_playlist_switch();
     streaming_coordinator.reset();
+    let history_limit = configuration!().streaming.metadata.played_history_limit;
+    streaming_coordinator.load_playlist_state(std::path::Path::new(&path), history_limit);
+    hydrate_playlist_metadata(
+        player,
+        streaming,
+        streaming_coordinator,
+        &track_metadata_cache_path(),
+    );
     if configuration!().preshuffle {
         player.shuffle();
     }
@@ -611,6 +736,7 @@ pub fn handle_playlist_controls(
         crate::streaming::RefreshMode::UiAndPool,
     );
     trigger_lyrics_backfill(streaming, player, Some(&path));
+    trigger_metadata_backfill(streaming, player, Some(&path), false);
 
     if configuration!().restore_last_playlist
         && let Err(e) = save_last_playlist(path)

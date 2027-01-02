@@ -34,6 +34,7 @@ pub enum EntryId {
     Streaming,
     LyricsLayer,
     LyricsBackfill,
+    MetadataBackfill,
 }
 
 const LOGGER_FILTER_SPEC: &str = "info, discord_presence=off";

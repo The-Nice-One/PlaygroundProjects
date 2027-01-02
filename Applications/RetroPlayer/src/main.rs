@@ -37,7 +37,8 @@ use views::*;
 use crate::{
     handlers::{
         apply_playlist_guidelines, artist_profile_cache_path, build_scoring_context,
-        collect_lookahead_artists, trigger_lyrics_backfill, trigger_recommendation_refresh,
+        collect_lookahead_artists, hydrate_playlist_metadata, track_metadata_cache_path,
+        trigger_lyrics_backfill, trigger_metadata_backfill, trigger_recommendation_refresh,
     },
     streaming::{session::StreamingEvent, ytdlp},
     views::{control::ControlView, log::LogView, streaming::StreamingView},
@@ -207,6 +208,14 @@ fn main() {
     .with_models_dir(PROJECT_DIRECTORY.data_dir().join("alignment_models"));
     let mut streaming_coordinator = streaming::StreamingCoordinator::new();
     if let Some(dir) = active_playlist_dir.as_deref().filter(|d| !d.is_empty()) {
+        let history_limit = configuration!().streaming.metadata.played_history_limit;
+        streaming_coordinator.load_playlist_state(std::path::Path::new(dir), history_limit);
+        hydrate_playlist_metadata(
+            &player,
+            &mut streaming_session,
+            &mut streaming_coordinator,
+            &track_metadata_cache_path(),
+        );
         apply_playlist_guidelines(
             std::path::Path::new(dir),
             &mut streaming_session,
@@ -227,6 +236,12 @@ fn main() {
         );
     }
     trigger_lyrics_backfill(&streaming_session, &player, active_playlist_dir.as_deref());
+    trigger_metadata_backfill(
+        &mut streaming_session,
+        &player,
+        active_playlist_dir.as_deref(),
+        false,
+    );
 
     let mut null_component = retro_engine::components::Null::disabled();
     let mut null_component_2 = retro_engine::components::Null::disabled();
@@ -237,7 +252,7 @@ fn main() {
     view_registry.register(Box::new(LogView::new()));
 
     let mut running = true;
-    let mut is_navigating_previous = false;
+    let mut stop_reason = streaming::StopReason::None;
     let mut last_topup_refresh_attempt: Option<std::time::Instant> =
         Some(std::time::Instant::now());
     let mut last_refresh_generation = streaming_session.refresh_generation;
@@ -264,36 +279,89 @@ fn main() {
             && !player.songs.is_empty()
             && playback_failures_in_row < player.songs.len()
         {
-            if is_navigating_previous {
-                is_navigating_previous = false;
-            } else {
-                let is_auto_stream = player
-                    .current()
-                    .map(|(_, path)| path.contains("recommendations"))
-                    .unwrap_or(false);
-
-                if is_auto_stream {
-                    if let Some((removed_name, _)) = player.advance_and_remove_current() {
-                        let ctx = streaming_session.track_contexts.get(&removed_name).cloned();
-                        streaming_coordinator.mark_played(
-                            &removed_name,
-                            ctx.as_ref().and_then(|c| c.recording_mbid.as_deref()),
-                            ctx.as_ref()
-                                .map(|c| c.artists.as_slice())
-                                .unwrap_or(&[]),
-                        );
-                    }
-                } else {
-                    player.next();
+            let reason = std::mem::take(&mut stop_reason);
+            match reason {
+                streaming::StopReason::Previous => {}
+                streaming::StopReason::PlaylistSwitch => {
+                    active_track_id = None;
+                    active_track_duration_ms = 0;
                 }
-
-                if configuration!().streaming.streaming_mode {
-                    if streaming_coordinator.on_song_played() {
-                        trigger_recommendation_refresh(
-                            &mut streaming_session,
-                            &player,
-                            streaming::RefreshMode::PoolOnly,
+                streaming::StopReason::None | streaming::StopReason::Skipped { .. } => {
+                    if active_track_id.is_some()
+                        && active_track_duration_ms > 0
+                        && let Some(outcome) = streaming::classify_playback_outcome(
+                            reason,
+                            active_track_duration_ms,
+                        )
+                        && let Some((finished_key, finished_path)) =
+                            player.current().map(|(k, p)| (k.clone(), p.clone()))
+                    {
+                        let is_auto_stream_track = finished_path.contains("recommendations");
+                        let ctx_entry = streaming_session.track_contexts.get(&finished_key).cloned();
+                        let artists = ctx_entry
+                            .as_ref()
+                            .map(|c| c.artists.clone())
+                            .filter(|a| !a.is_empty())
+                            .unwrap_or_else(|| {
+                                streaming::library::parse_song_name(&finished_key).0
+                            });
+                        let tags = ctx_entry
+                            .as_ref()
+                            .filter(|c| !c.tag_profile.is_empty())
+                            .map(|c| c.tag_profile.to_sorted_pairs())
+                            .or_else(|| {
+                                streaming_session
+                                    .active_track_profile(
+                                        Some(&finished_key),
+                                        Some(&finished_path),
+                                        &artist_profile_cache_path(),
+                                    )
+                                    .map(|p| p.to_sorted_pairs())
+                            })
+                            .unwrap_or_default();
+                        streaming_coordinator.record_playback_outcome(
+                            outcome,
+                            &finished_key,
+                            &artists,
+                            &tags,
+                            is_auto_stream_track,
                         );
+                        streaming_session.update_scoring_context(build_scoring_context(
+                            &player,
+                            &streaming_session,
+                            &streaming_coordinator,
+                            &artist_profile_cache_path(),
+                        ));
+                    }
+                    active_track_id = None;
+                    active_track_duration_ms = 0;
+
+                    let is_auto_stream = player
+                        .current()
+                        .map(|(_, path)| path.contains("recommendations"))
+                        .unwrap_or(false);
+
+                    if is_auto_stream {
+                        if let Some((removed_name, _)) = player.advance_and_remove_current() {
+                            let ctx = streaming_session.track_contexts.get(&removed_name).cloned();
+                            streaming_coordinator.mark_played(
+                                &removed_name,
+                                ctx.as_ref().and_then(|c| c.recording_mbid.as_deref()),
+                                ctx.as_ref().map(|c| c.artists.as_slice()).unwrap_or(&[]),
+                            );
+                        }
+                    } else {
+                        player.next();
+                    }
+
+                    if configuration!().streaming.streaming_mode {
+                        if streaming_coordinator.on_song_played() {
+                            trigger_recommendation_refresh(
+                                &mut streaming_session,
+                                &player,
+                                streaming::RefreshMode::PoolOnly,
+                            );
+                        }
                     }
                 }
             }
@@ -407,13 +475,17 @@ fn main() {
                 MediaControlEvent::Next => {
                     playback_failures_in_row = 0;
                     if let Some(s) = sound.as_mut() {
+                        let pos_ms = (s.position().max(0.0) * 1000.0) as u64;
+                        stop_reason = streaming::StopReason::Skipped {
+                            position_ms: pos_ms,
+                        };
                         s.stop(Tween::default());
                     }
                 }
                 MediaControlEvent::Previous => {
                     playback_failures_in_row = 0;
                     player.previous();
-                    is_navigating_previous = true;
+                    stop_reason = streaming::StopReason::Previous;
                     if let Some(s) = sound.as_mut() {
                         s.stop(Tween::default());
                     }
@@ -655,6 +727,46 @@ fn main() {
                         }
                     }
                 }
+                StreamingEvent::MetadataBackfillStarted { total, .. } => {
+                    logger!().add_entry(
+                        EntryId::MetadataBackfill,
+                        Entry::new(format!("Indexing tags for {} tracks...", total)),
+                    );
+                }
+                StreamingEvent::TrackMetadataUpdated { generation, update } => {
+                    if generation == streaming_session.metadata_generation() {
+                        streaming_coordinator.add_local_track_profile(&update.profile, 0.75);
+                        streaming_session.register_track_context(
+                            update.song_key,
+                            crate::streaming::session::TrackContext {
+                                recording_mbid: update.recording_mbid,
+                                artists: update.artists,
+                                tag_profile: update.profile,
+                            },
+                        );
+                        streaming_session.update_scoring_context(build_scoring_context(
+                            &player,
+                            &streaming_session,
+                            &streaming_coordinator,
+                            &artist_profile_cache_path(),
+                        ));
+                    }
+                }
+                StreamingEvent::MetadataBackfillFinished {
+                    checked,
+                    updated,
+                    embedded,
+                    skipped,
+                    failed,
+                    ..
+                } => {
+                    if let Some(entry) = logger!().get_entry(EntryId::MetadataBackfill) {
+                        entry.complete(format!(
+                            "Metadata index complete: {} checked, {} updated, {} embedded, {} skipped, {} failed",
+                            checked, updated, embedded, skipped, failed
+                        ));
+                    }
+                }
             }
         }
 
@@ -678,6 +790,7 @@ fn main() {
                     let mut live_ctx = streaming_session.scoring_context.clone();
                     live_ctx.lookahead_artists = collect_lookahead_artists(&player);
                     live_ctx.recent_artists = streaming_coordinator.recent_artists_slice();
+                    streaming_coordinator.populate_scoring_feedback(&mut live_ctx);
 
                     if let Some((candidate, top_score)) = streaming_coordinator.pick_candidate(
                         |name| player.songs.contains_key(name),
@@ -713,7 +826,11 @@ fn main() {
                             };
                         let download_dir = base_dir.join("recommendations");
                         let download_options =
-                            crate::streaming::DownloadOptions::from_streaming(&config.streaming);
+                            crate::streaming::DownloadOptions::from_streaming(&config.streaming)
+                                .with_cache_paths(
+                                    track_metadata_cache_path(),
+                                    artist_profile_cache_path(),
+                                );
                         let lyrics_config = config.lyrics.clone();
                         drop(config);
 
@@ -760,7 +877,7 @@ fn main() {
                 volume_bar: &mut volume_bar,
                 sound: &mut sound,
                 player: &mut player,
-                is_navigating_previous: &mut is_navigating_previous,
+                stop_reason: &mut stop_reason,
                 log: &log,
                 search: &mut search,
                 recommendations: &mut recommendations,
@@ -793,6 +910,9 @@ fn main() {
         if player.songs.is_empty() && active_track_id.is_some() {
             overlay_bridge.clear_track();
             active_track_id = None;
+            stop_reason = streaming::StopReason::None;
+        } else if player.songs.is_empty() {
+            stop_reason = streaming::StopReason::None;
         }
         if let (Some(s), Some(tid)) = (&sound, active_track_id) {
             let pos_ms = (s.position().max(0.0) * 1000.0) as u64;

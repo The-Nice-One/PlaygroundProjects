@@ -60,6 +60,7 @@ impl View<ViewState<'_>> for StreamingView {
             state.song_list,
             state.sound,
             state.control_panel,
+            state.stop_reason,
         );
 
         if state.search.get_state().unwrap_or(State::Disabled) == State::Hovered {

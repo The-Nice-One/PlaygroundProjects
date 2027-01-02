@@ -8,15 +8,21 @@ use std::sync::{
 
 use super::guidelines::PlaylistGuidelines;
 use super::library::{LibraryIndex, parse_song_name};
+use super::backfill::{
+    BackfillTarget, MetadataBackfillMode, NetworkMetadataBackend, TrackMetadataUpdate,
+    run_metadata_backfill_with_backend,
+};
 use super::recommend::{
-    ARTIST_PROFILE_CACHE_FILE, MbRateLimiter, RecommendedTrack, StreamingConfigSnapshot,
-    artists_match, generate_recommendations, load_artist_profile_cache, lookup_recording_metadata,
-    normalize_artist_name, sanitize_filename,
+    ARTIST_PROFILE_CACHE_FILE, LbRateLimiter, MbRateLimiter, RecommendedTrack,
+    StreamingConfigSnapshot, artists_match, fetch_recording_metadata_batch,
+    generate_recommendations, load_artist_profile_cache, lookup_recording_with_mbid,
+    normalize_artist_name, resolve_artist_profile, sanitize_filename, save_artist_profile_cache,
 };
 use super::scoring::{
     ScoringContext, canonical_track_key, is_track_allowed, rank_candidates_for_ui,
 };
-use super::tags::TagProfile;
+use super::tags::{TagProfile, split_genre_and_mood};
+use super::track_cache::{MetadataLookupStatus, TrackFacts, file_mtime_secs, update_cache_locked};
 use super::ytdlp;
 
 /// How many of the library's most-represented artists to use as recommendation
@@ -42,12 +48,15 @@ pub enum RefreshMode {
     PoolOnly,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DownloadOptions {
     pub ytdlp_path: String,
     pub ffmpeg_path: String,
     pub download_format: crate::configuration::DownloadFormat,
     pub mp4: crate::configuration::Mp4Config,
+    pub metadata: crate::configuration::MetadataConfig,
+    pub track_cache_path: Option<PathBuf>,
+    pub artist_profile_cache_path: Option<PathBuf>,
 }
 
 impl DownloadOptions {
@@ -57,7 +66,16 @@ impl DownloadOptions {
             ffmpeg_path: cfg.ffmpeg_path.clone(),
             download_format: cfg.download_format,
             mp4: cfg.mp4.clone(),
+            metadata: cfg.metadata.clone(),
+            track_cache_path: None,
+            artist_profile_cache_path: None,
         }
+    }
+
+    pub fn with_cache_paths(mut self, track_cache: PathBuf, artist_cache: PathBuf) -> Self {
+        self.track_cache_path = Some(track_cache);
+        self.artist_profile_cache_path = Some(artist_cache);
+        self
     }
 }
 
@@ -148,6 +166,22 @@ pub enum StreamingEvent {
         skipped: usize,
         failed: usize,
     },
+    MetadataBackfillStarted {
+        generation: u64,
+        total: usize,
+    },
+    TrackMetadataUpdated {
+        generation: u64,
+        update: TrackMetadataUpdate,
+    },
+    MetadataBackfillFinished {
+        generation: u64,
+        checked: usize,
+        updated: usize,
+        embedded: usize,
+        skipped: usize,
+        failed: usize,
+    },
 }
 
 /// Owns the channel and in-memory state for the streaming feature. Lives in the
@@ -164,6 +198,8 @@ pub struct StreamingSession {
     pub ui_refresh_pending: bool,
     pub refresh_generation: u64,
     backfill_generation: Arc<AtomicU64>,
+    metadata_generation: Arc<AtomicU64>,
+    metadata_backfill_mode_this_gen: Option<MetadataBackfillMode>,
     pub ui_batch_size: usize,
     pub last_manual_anchor: Option<String>,
     pub guidelines: PlaylistGuidelines,
@@ -195,6 +231,8 @@ impl StreamingSession {
             ui_refresh_pending: false,
             refresh_generation: 0,
             backfill_generation: Arc::new(AtomicU64::new(0)),
+            metadata_generation: Arc::new(AtomicU64::new(0)),
+            metadata_backfill_mode_this_gen: None,
             ui_batch_size: ui_batch_size.max(1),
             last_manual_anchor: None,
             guidelines: PlaylistGuidelines::default(),
@@ -276,6 +314,10 @@ impl StreamingSession {
         self.backfill_generation.load(Ordering::SeqCst)
     }
 
+    pub fn metadata_generation(&self) -> u64 {
+        self.metadata_generation.load(Ordering::SeqCst)
+    }
+
     pub fn send_event(&self, event: StreamingEvent) {
         let _ = self.tx.send(event);
     }
@@ -284,6 +326,8 @@ impl StreamingSession {
     pub fn invalidate_and_clear_for_playlist_switch(&mut self) {
         self.refresh_generation += 1;
         self.backfill_generation.fetch_add(1, Ordering::SeqCst);
+        self.metadata_generation.fetch_add(1, Ordering::SeqCst);
+        self.metadata_backfill_mode_this_gen = None;
         self.refreshing = false;
         self.ui_refresh_pending = false;
         self.display_mode = StreamingDisplayMode::Recommendations;
@@ -515,13 +559,91 @@ impl StreamingSession {
             let download_mbid = track.recording_mbid.clone();
             let download_tags = track.tags.clone();
 
-            let result = (|| -> anyhow::Result<(String, PathBuf, Vec<String>)> {
+            let result = (|| -> anyhow::Result<(
+                String,
+                PathBuf,
+                Vec<String>,
+                Option<String>,
+                Vec<(String, f32)>,
+            )> {
+                let mut dl_mbid = download_mbid;
+                let mut dl_tags = download_tags;
+                let sync_cached_track =
+                    |path: &Path,
+                     artists: &[String],
+                     title: &str,
+                     mbid: &mut Option<String>,
+                     tags: &mut Vec<(String, f32)>| {
+                        if tags.is_empty() {
+                            let disk = ytdlp::read_track_genre_and_mood(path);
+                            if !disk.is_empty() {
+                                *tags = TagProfile::from_raw_names(&disk, 1.0).into_sorted_pairs();
+                            }
+                        }
+                        if mbid.is_none() {
+                            *mbid = ytdlp::read_track_recording_mbid(path);
+                        }
+                        if let Some(ref tc_path) = options.track_cache_path
+                            && (!tags.is_empty() || mbid.is_some())
+                        {
+                            let profile = TagProfile::from_weighted_pairs(tags);
+                            let (genre, mood) = split_genre_and_mood(&profile);
+                            let key = canonical_track_key(artists, title);
+                            let path_key = super::cache::normalize_cache_key(path);
+                            let mtime = file_mtime_secs(path);
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            let embedded = !ytdlp::read_track_genre_and_mood(path).is_empty()
+                                || ytdlp::read_track_recording_mbid(path).is_some();
+                            let status = if embedded {
+                                MetadataLookupStatus::EmbeddedTags
+                            } else {
+                                MetadataLookupStatus::Resolved
+                            };
+                            let _ = update_cache_locked(tc_path, |cache| {
+                                cache.upsert_track(
+                                    path_key,
+                                    key,
+                                    mtime,
+                                    now,
+                                    status,
+                                    embedded,
+                                    Some(TrackFacts {
+                                        recording_mbid: mbid.clone(),
+                                        artists: artists.to_vec(),
+                                        genre,
+                                        mood,
+                                        tag_pairs: tags.clone(),
+                                        release_year: None,
+                                        duration_ms: track.duration_ms,
+                                        updated_at: now,
+                                    }),
+                                );
+                            });
+                        }
+                    };
+
                 let ext = options.download_format.extension();
                 let initial_song_key = sanitize_filename(&track.song_name());
                 let initial_output_path = download_dir.join(format!("{}.{}", initial_song_key, ext));
                 if initial_output_path.exists() {
                     log::debug!("Reusing cached media file: {:?}", initial_output_path);
-                    return Ok((initial_song_key, initial_output_path, track.artists.clone()));
+                    sync_cached_track(
+                        &initial_output_path,
+                        &track.artists,
+                        &track.title,
+                        &mut dl_mbid,
+                        &mut dl_tags,
+                    );
+                    return Ok((
+                        initial_song_key,
+                        initial_output_path,
+                        track.artists.clone(),
+                        dl_mbid,
+                        dl_tags,
+                    ));
                 }
 
                 let video_id = if let Some(id) = &track.video_id {
@@ -551,10 +673,13 @@ impl StreamingSession {
                     (track.artists.clone(), track.title.clone(), track.album.clone())
                 } else if let Some(primary_artist) = track.artists.first() {
                     let mut limiter = MbRateLimiter::new();
-                    if let Some((mb_artists, mb_title, mb_album)) =
-                        lookup_recording_metadata(primary_artist, &track.title, &mut limiter)
+                    if let Some(mb_res) =
+                        lookup_recording_with_mbid(primary_artist, &track.title, &mut limiter)
                     {
-                        let mut combined = mb_artists;
+                        if dl_mbid.is_none() {
+                            dl_mbid = mb_res.recording_mbid;
+                        }
+                        let mut combined = mb_res.artists;
                         if track.artists.len() > 1 {
                             for extra in &track.artists[1..] {
                                 if !combined.iter().any(|a| artists_match(a, extra)) {
@@ -562,7 +687,7 @@ impl StreamingSession {
                                 }
                             }
                         }
-                        (combined, mb_title, mb_album)
+                        (combined, mb_res.title, mb_res.album)
                     } else {
                         (track.artists.clone(), track.title.clone(), track.album.clone())
                     }
@@ -580,7 +705,14 @@ impl StreamingSession {
                 let output_path = download_dir.join(format!("{}.{}", song_key, ext));
                 if output_path.exists() {
                     log::debug!("Reusing cached media file: {:?}", output_path);
-                    return Ok((song_key, output_path, final_artists));
+                    sync_cached_track(
+                        &output_path,
+                        &final_artists,
+                        &final_title,
+                        &mut dl_mbid,
+                        &mut dl_tags,
+                    );
+                    return Ok((song_key, output_path, final_artists, dl_mbid, dl_tags));
                 }
 
                 let staging_id = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -686,31 +818,130 @@ impl StreamingSession {
                     }
                 }
 
-                ytdlp::tag_file(
+                if dl_tags.is_empty() {
+                    if let Some(ref mbid) = dl_mbid {
+                        let mut lb_limiter = LbRateLimiter::new();
+                        if let Ok(mut map) = fetch_recording_metadata_batch(
+                            std::slice::from_ref(mbid),
+                            &mut lb_limiter,
+                        ) && let Some(meta) = map.remove(mbid)
+                        {
+                            dl_tags = meta.tags;
+                        }
+                    }
+                    if dl_tags.is_empty()
+                        && let Some(ref artist_cache_path) = options.artist_profile_cache_path
+                        && !final_artists.is_empty()
+                    {
+                        let mut artist_cache = load_artist_profile_cache(artist_cache_path, None);
+                        let mut mb_limiter = MbRateLimiter::new();
+                        let mut combined = TagProfile::default();
+                        let mut changed = false;
+                        for artist in &final_artists {
+                            let before = artist_cache.len();
+                            if let Ok(prof) = resolve_artist_profile(
+                                artist,
+                                Some(&final_title),
+                                &mut artist_cache,
+                                &mut mb_limiter,
+                            ) {
+                                if artist_cache.len() != before {
+                                    changed = true;
+                                }
+                                if !prof.tags.is_empty() {
+                                    combined.merge_profile(
+                                        &TagProfile::from_weighted_pairs(&prof.tags),
+                                        1.0,
+                                    );
+                                }
+                            }
+                        }
+                        if changed {
+                            let _ = save_artist_profile_cache(artist_cache_path, &artist_cache);
+                        }
+                        if !combined.is_empty() {
+                            dl_tags = combined.into_sorted_pairs();
+                        }
+                    }
+                }
+
+                let tag_profile = TagProfile::from_weighted_pairs(&dl_tags);
+                let (genre, mood) = split_genre_and_mood(&tag_profile);
+                let extra_payload = if options.metadata.embed_in_audio {
+                    ytdlp::TrackTagWritePayload {
+                        genre: genre.clone(),
+                        mood: mood.clone(),
+                        recording_mbid: dl_mbid.clone(),
+                    }
+                } else {
+                    ytdlp::TrackTagWritePayload::default()
+                };
+
+                ytdlp::tag_file_with_metadata(
                     &staged_media,
                     &final_artists,
                     &final_title,
                     album.as_deref(),
                     &url,
                     lyrics_str.as_deref(),
+                    &extra_payload,
                 )?;
                 move_staged_file(&staged_media, &output_path)?;
                 if let Some(content) = pending_lrc_save {
                     let _ = ytdlp::save_lrc_file(&output_path, &content);
                 }
-                Ok((song_key, output_path, final_artists))
+                if let Some(ref tc_path) = options.track_cache_path
+                    && (!dl_tags.is_empty() || dl_mbid.is_some())
+                {
+                    let embedded = options.metadata.embed_in_audio && !extra_payload.is_empty();
+                    let status = if embedded {
+                        MetadataLookupStatus::EmbeddedTags
+                    } else {
+                        MetadataLookupStatus::Resolved
+                    };
+                    let key = canonical_track_key(&final_artists, &final_title);
+                    let path_key = super::cache::normalize_cache_key(&output_path);
+                    let mtime = file_mtime_secs(&output_path);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let _ = update_cache_locked(tc_path, |cache| {
+                        cache.upsert_track(
+                            path_key,
+                            key,
+                            mtime,
+                            now,
+                            status,
+                            embedded,
+                            Some(TrackFacts {
+                                recording_mbid: dl_mbid.clone(),
+                                artists: final_artists.clone(),
+                                genre: genre.clone(),
+                                mood: mood.clone(),
+                                tag_pairs: dl_tags.clone(),
+                                release_year: None,
+                                duration_ms: track.duration_ms,
+                                updated_at: now,
+                            }),
+                        );
+                    });
+                }
+                Ok((song_key, output_path, final_artists, dl_mbid, dl_tags))
             })();
 
             let event = match result {
-                Ok((song_key, path, final_artists)) => StreamingEvent::DownloadComplete {
-                    in_flight_key,
-                    song_key,
-                    path,
-                    origin,
-                    recording_mbid: download_mbid,
-                    artists: final_artists,
-                    tags: download_tags,
-                },
+                Ok((song_key, path, final_artists, resolved_mbid, resolved_tags)) => {
+                    StreamingEvent::DownloadComplete {
+                        in_flight_key,
+                        song_key,
+                        path,
+                        origin,
+                        recording_mbid: resolved_mbid,
+                        artists: final_artists,
+                        tags: resolved_tags,
+                    }
+                }
                 Err(e) => StreamingEvent::DownloadFailed(in_flight_key, e.to_string()),
             };
             let _ = tx.send(event);
@@ -977,6 +1208,79 @@ impl StreamingSession {
         });
     }
 
+    pub fn start_metadata_backfill(
+        &mut self,
+        targets: Vec<BackfillTarget>,
+        mode: MetadataBackfillMode,
+        embed_in_audio: bool,
+        cooldown_hours: u64,
+        track_cache_path: PathBuf,
+        artist_cache_path: PathBuf,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.metadata_backfill_mode_this_gen
+            && (existing == mode
+                || (existing == MetadataBackfillMode::IndexAndEmbed
+                    && mode == MetadataBackfillMode::IndexOnly))
+        {
+            return;
+        }
+
+        let filtered: Vec<BackfillTarget> = targets
+            .into_iter()
+            .filter(|t| {
+                let stem = t
+                    .path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                !self.in_flight.contains(&stem)
+            })
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+
+        self.metadata_backfill_mode_this_gen = Some(mode);
+        let expected_gen = self.metadata_generation();
+        let gen_arc = Arc::clone(&self.metadata_generation);
+        let tx = self.tx.clone();
+
+        std::thread::spawn(move || {
+            let _ = tx.send(StreamingEvent::MetadataBackfillStarted {
+                generation: expected_gen,
+                total: filtered.len(),
+            });
+            let mut backend = NetworkMetadataBackend::new(artist_cache_path);
+            let summary = run_metadata_backfill_with_backend(
+                &filtered,
+                mode,
+                embed_in_audio,
+                cooldown_hours,
+                &track_cache_path,
+                &gen_arc,
+                expected_gen,
+                &mut backend,
+                |update| {
+                    let _ = tx.send(StreamingEvent::TrackMetadataUpdated {
+                        generation: expected_gen,
+                        update,
+                    });
+                },
+            );
+            let _ = tx.send(StreamingEvent::MetadataBackfillFinished {
+                generation: expected_gen,
+                checked: summary.checked,
+                updated: summary.updated,
+                embedded: summary.embedded,
+                skipped: summary.skipped,
+                failed: summary.failed,
+            });
+        });
+    }
+
     /// Drains all pending events. Call once per main-loop iteration; the caller is
     /// responsible for acting on each event (updating `player.songs`, the
     /// recommendations Grid's labels, and the log).
@@ -1141,6 +1445,35 @@ impl StreamingSession {
                         });
                     }
                 }
+                StreamingEvent::MetadataBackfillStarted { generation, total } => {
+                    if generation == self.metadata_generation() {
+                        events.push(StreamingEvent::MetadataBackfillStarted { generation, total });
+                    }
+                }
+                StreamingEvent::TrackMetadataUpdated { generation, update } => {
+                    if generation == self.metadata_generation() {
+                        events.push(StreamingEvent::TrackMetadataUpdated { generation, update });
+                    }
+                }
+                StreamingEvent::MetadataBackfillFinished {
+                    generation,
+                    checked,
+                    updated,
+                    embedded,
+                    skipped,
+                    failed,
+                } => {
+                    if generation == self.metadata_generation() {
+                        events.push(StreamingEvent::MetadataBackfillFinished {
+                            generation,
+                            checked,
+                            updated,
+                            embedded,
+                            skipped,
+                            failed,
+                        });
+                    }
+                }
             }
         }
         events
@@ -1180,6 +1513,7 @@ mod tests {
             ffmpeg_path: "nonexistent-ffmpeg".to_string(),
             download_format: crate::configuration::DownloadFormat::Mp3,
             mp4: Default::default(),
+            ..Default::default()
         };
         session.start_download(
             track,
@@ -1240,6 +1574,7 @@ mod tests {
             ffmpeg_path: "nonexistent-ffmpeg".to_string(),
             download_format: crate::configuration::DownloadFormat::Mp4,
             mp4: Default::default(),
+            ..Default::default()
         };
         session.start_download(
             track.clone(),
@@ -1888,6 +2223,131 @@ mod tests {
             .recommendations
             .iter()
             .all(|t| t.artists != vec!["Blocked Artist".to_string()]));
+    }
+
+    #[test]
+    fn test_start_download_cached_file_populates_track_cache_and_tags_on_reuse() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("retro_test_dl_tcache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let rec_dir = temp_dir.join("recommendations");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+
+        let track = RecommendedTrack {
+            artists: vec!["Kavinsky".to_string()],
+            title: "Nightcall".to_string(),
+            recording_mbid: Some("mbid-nc".to_string()),
+            source_artist: "Kavinsky".to_string(),
+            tags: vec![("synthwave".to_string(), 1.0), ("dreamy".to_string(), 0.9)],
+            ..Default::default()
+        };
+
+        let cached_file = rec_dir.join("Kavinsky - Nightcall.mp3");
+        let mut mp3_bytes = vec![0u8; 417 * 2];
+        for off in [0usize, 417usize] {
+            mp3_bytes[off] = 0xFF;
+            mp3_bytes[off + 1] = 0xFB;
+            mp3_bytes[off + 2] = 0x90;
+            mp3_bytes[off + 3] = 0x00;
+        }
+        std::fs::write(&cached_file, mp3_bytes).unwrap();
+        let (genre, mood) = super::super::tags::split_genre_and_mood(
+            &TagProfile::from_weighted_pairs(&track.tags),
+        );
+        ytdlp::tag_file_with_metadata(
+            &cached_file,
+            &track.artists,
+            &track.title,
+            None,
+            "https://music.youtube.com/watch?v=nc",
+            None,
+            &ytdlp::TrackTagWritePayload {
+                genre,
+                mood,
+                recording_mbid: track.recording_mbid.clone(),
+            },
+        )
+        .unwrap();
+
+        let track_cache_path = temp_dir.join("track_metadata_cache.json");
+        let mut session = StreamingSession::new();
+        let options = DownloadOptions {
+            ytdlp_path: "nonexistent-ytdlp".to_string(),
+            ffmpeg_path: "nonexistent-ffmpeg".to_string(),
+            download_format: crate::configuration::DownloadFormat::Mp3,
+            mp4: Default::default(),
+            metadata: Default::default(),
+            track_cache_path: Some(track_cache_path.clone()),
+            artist_profile_cache_path: None,
+        };
+
+        session.start_download(
+            track,
+            rec_dir.clone(),
+            options,
+            crate::configuration::LyricsConfig::default(),
+            DownloadOrigin::Streaming {
+                playlist_dir: temp_dir.clone(),
+            },
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw_complete = false;
+        while std::time::Instant::now() < deadline {
+            for ev in session.poll() {
+                if let StreamingEvent::DownloadComplete {
+                    tags,
+                    recording_mbid,
+                    ..
+                } = ev
+                {
+                    assert_eq!(recording_mbid.as_deref(), Some("mbid-nc"));
+                    assert!(tags.iter().any(|(t, _)| t == "synthwave"));
+                    saw_complete = true;
+                }
+            }
+            if saw_complete {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(saw_complete);
+        let tcache = super::super::track_cache::load_track_metadata_cache(&track_cache_path);
+        assert!(tcache.get_facts_for_track("kavinsky|nightcall").is_some());
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_invalidate_increments_metadata_generation_and_take_next_filters_skipped_keys() {
+        let mut session = StreamingSession::new();
+        let l0 = session.backfill_generation();
+        let m0 = session.metadata_generation();
+        session.invalidate_and_clear_for_playlist_switch();
+        assert_eq!(session.backfill_generation(), l0 + 1);
+        assert_eq!(session.metadata_generation(), m0 + 1);
+
+        let blocked = RecommendedTrack {
+            artists: vec!["Blocked".to_string()],
+            title: "Skip Me".to_string(),
+            tags: vec![("synthwave".to_string(), 1.0)],
+            ..Default::default()
+        };
+        let keep = RecommendedTrack {
+            artists: vec!["Allowed".to_string()],
+            title: "Keep Me".to_string(),
+            tags: vec![("synthwave".to_string(), 1.0)],
+            ..Default::default()
+        };
+        session.unshown_pool = vec![blocked.clone(), keep.clone()];
+        session.global_pool = session.unshown_pool.clone();
+        let mut ctx = ScoringContext::default();
+        ctx.skipped_track_keys
+            .insert(canonical_track_key(&blocked.artists, &blocked.title));
+        session.update_scoring_context(ctx);
+
+        let batch = session.take_next_ui_batch(5).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].title, "Keep Me");
     }
 }
 

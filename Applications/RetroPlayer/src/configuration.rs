@@ -62,6 +62,15 @@ preset = \"original\"
 # max_height = 1080
 # faststart = true
 
+# Genre/mood tag embedding, Option C+ indexing, and cross-restart history.
+[streaming.metadata]
+embed_in_audio = true
+index_on_streaming = true
+backfill_missing = false
+backfill_recommendations = false
+backfill_cooldown_hours = 24
+played_history_limit = 500
+
 # Lyrics fetching & embedding configuration.
 [lyrics]
 enabled = true
@@ -371,6 +380,8 @@ pub struct StreamingTemplate {
     pub recommendations_cache_limit: usize,
     #[serde(default)]
     pub mp4: Mp4Template,
+    #[serde(default)]
+    pub metadata: MetadataTemplate,
 }
 
 impl Default for StreamingTemplate {
@@ -386,7 +397,70 @@ impl Default for StreamingTemplate {
             download_directory: String::new(),
             recommendations_cache_limit: 30,
             mp4: Mp4Template::default(),
+            metadata: MetadataTemplate::default(),
         }
+    }
+}
+
+fn default_played_history_limit() -> usize {
+    500
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct MetadataTemplate {
+    #[serde(default = "default_true")]
+    pub embed_in_audio: bool,
+    #[serde(default = "default_true")]
+    pub index_on_streaming: bool,
+    #[serde(default)]
+    pub backfill_missing: bool,
+    #[serde(default)]
+    pub backfill_recommendations: bool,
+    #[serde(default = "default_backfill_cooldown_hours")]
+    pub backfill_cooldown_hours: u64,
+    #[serde(default = "default_played_history_limit")]
+    pub played_history_limit: usize,
+}
+
+impl Default for MetadataTemplate {
+    fn default() -> Self {
+        Self {
+            embed_in_audio: true,
+            index_on_streaming: true,
+            backfill_missing: false,
+            backfill_recommendations: false,
+            backfill_cooldown_hours: default_backfill_cooldown_hours(),
+            played_history_limit: default_played_history_limit(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MetadataConfig {
+    pub embed_in_audio: bool,
+    pub index_on_streaming: bool,
+    pub backfill_missing: bool,
+    pub backfill_recommendations: bool,
+    pub backfill_cooldown_hours: u64,
+    pub played_history_limit: usize,
+}
+
+impl From<MetadataTemplate> for MetadataConfig {
+    fn from(val: MetadataTemplate) -> Self {
+        Self {
+            embed_in_audio: val.embed_in_audio,
+            index_on_streaming: val.index_on_streaming,
+            backfill_missing: val.backfill_missing,
+            backfill_recommendations: val.backfill_recommendations,
+            backfill_cooldown_hours: val.backfill_cooldown_hours,
+            played_history_limit: val.played_history_limit,
+        }
+    }
+}
+
+impl Default for MetadataConfig {
+    fn default() -> Self {
+        MetadataTemplate::default().into()
     }
 }
 
@@ -728,6 +802,7 @@ pub struct StreamingConfig {
     pub download_directory: String,
     pub recommendations_cache_limit: usize,
     pub mp4: Mp4Config,
+    pub metadata: MetadataConfig,
 }
 
 impl From<StreamingTemplate> for StreamingConfig {
@@ -743,6 +818,7 @@ impl From<StreamingTemplate> for StreamingConfig {
             download_directory: value.download_directory,
             recommendations_cache_limit: value.recommendations_cache_limit,
             mp4: value.mp4.into(),
+            metadata: value.metadata.into(),
         }
     }
 }
@@ -760,6 +836,7 @@ impl std::default::Default for StreamingConfig {
             download_directory: String::new(),
             recommendations_cache_limit: 30,
             mp4: Mp4Config::default(),
+            metadata: MetadataConfig::default(),
         }
     }
 }
@@ -1306,5 +1383,60 @@ mod tests {
         assert_eq!(default_cfg.streaming.download_format, DownloadFormat::Mp3);
         assert_eq!(default_cfg.streaming.ffmpeg_path, "ffmpeg");
         assert_eq!(default_cfg.streaming.mp4.preset, Mp4Preset::Original);
+    }
+
+    #[test]
+    fn test_streaming_metadata_config_defaults_and_overrides() {
+        let legacy_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [streaming]
+            enabled = true
+        "#;
+        let legacy_cfg: Configuration =
+            toml::from_str::<ConfigurationTemplate>(legacy_toml)
+                .unwrap()
+                .into();
+        assert!(legacy_cfg.streaming.metadata.embed_in_audio);
+        assert!(legacy_cfg.streaming.metadata.index_on_streaming);
+        assert!(!legacy_cfg.streaming.metadata.backfill_missing);
+        assert!(!legacy_cfg.streaming.metadata.backfill_recommendations);
+        assert_eq!(legacy_cfg.streaming.metadata.backfill_cooldown_hours, 24);
+        assert_eq!(legacy_cfg.streaming.metadata.played_history_limit, 500);
+
+        let custom_toml = r#"
+            songs_directory = "C:/Music"
+            discord_presence = false
+            theme = { primary = "default", secondary = "dark-grey", accent = "blue" }
+            [streaming]
+            enabled = true
+            [streaming.metadata]
+            embed_in_audio = false
+            index_on_streaming = false
+            backfill_missing = true
+            backfill_recommendations = true
+            backfill_cooldown_hours = 12
+            played_history_limit = 250
+        "#;
+        let custom_cfg: Configuration =
+            toml::from_str::<ConfigurationTemplate>(custom_toml)
+                .unwrap()
+                .into();
+        assert!(!custom_cfg.streaming.metadata.embed_in_audio);
+        assert!(!custom_cfg.streaming.metadata.index_on_streaming);
+        assert!(custom_cfg.streaming.metadata.backfill_missing);
+        assert!(custom_cfg.streaming.metadata.backfill_recommendations);
+        assert_eq!(custom_cfg.streaming.metadata.backfill_cooldown_hours, 12);
+        assert_eq!(custom_cfg.streaming.metadata.played_history_limit, 250);
+
+        let default_cfg: Configuration =
+            toml::from_str::<ConfigurationTemplate>(DEFAULT_CONFIGURATION_CONTENT)
+                .unwrap()
+                .into();
+        assert!(default_cfg.streaming.metadata.embed_in_audio);
+        assert!(default_cfg.streaming.metadata.index_on_streaming);
+        assert!(!default_cfg.streaming.metadata.backfill_missing);
+        assert_eq!(default_cfg.streaming.metadata.played_history_limit, 500);
     }
 }

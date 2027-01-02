@@ -1,5 +1,9 @@
 use std::collections::{HashSet, VecDeque};
 
+use super::feedback::{
+    PLAYED_HISTORY_FILE, PlaybackOutcome, PlayedHistory, PlayedHistoryEntry,
+    PlaylistFeedbackState, now_unix_secs,
+};
 use super::guidelines::PlaylistGuidelines;
 use super::library::parse_song_name;
 use super::recommend::RecommendedTrack;
@@ -13,11 +17,15 @@ const RECENT_ARTISTS_LIMIT: usize = 5;
 #[derive(Default)]
 pub struct StreamingCoordinator {
     pub candidate_pool: Vec<RecommendedTrack>,
+    pub replay_pool: Vec<RecommendedTrack>,
     pub guidelines: PlaylistGuidelines,
     pub playlist_profile: TagProfile,
+    pub local_track_profile: TagProfile,
     pub seed_artists: Vec<String>,
     pub played_mbids: HashSet<String>,
     pub played_keys: HashSet<String>,
+    pub played_history: PlayedHistory,
+    pub feedback: PlaylistFeedbackState,
     pub recent_artists: VecDeque<String>,
     pub songs_played_since_refresh: usize,
     pub is_downloading: bool,
@@ -48,7 +56,66 @@ impl StreamingCoordinator {
 
     pub fn set_playlist_profile(&mut self, profile: TagProfile, seed_artists: Vec<String>) {
         self.playlist_profile = profile;
+        if !self.local_track_profile.is_empty() {
+            self.playlist_profile
+                .merge_profile(&self.local_track_profile, 0.75);
+        }
         self.seed_artists = seed_artists;
+    }
+
+    pub fn add_local_track_profile(&mut self, profile: &TagProfile, scale: f32) {
+        if profile.is_empty() || scale <= 0.0 {
+            return;
+        }
+        self.local_track_profile.merge_profile(profile, scale);
+        self.playlist_profile.merge_profile(profile, scale);
+    }
+
+    pub fn load_playlist_state(&mut self, playlist_dir: &std::path::Path, history_limit: usize) {
+        self.feedback = PlaylistFeedbackState::load_for_playlist(playlist_dir, history_limit);
+        let history_path = playlist_dir
+            .join("recommendations")
+            .join(PLAYED_HISTORY_FILE);
+        self.played_history = if history_limit > 0 {
+            PlayedHistory::load(&history_path)
+        } else {
+            PlayedHistory::default()
+        };
+        for entry in &self.played_history.entries {
+            if !entry.canonical_key.is_empty() {
+                self.played_keys.insert(entry.canonical_key.clone());
+            }
+            if let Some(mbid) = &entry.recording_mbid {
+                self.played_mbids.insert(mbid.clone());
+            }
+        }
+    }
+
+    pub fn populate_scoring_feedback(&self, ctx: &mut ScoringContext) {
+        self.feedback.populate_biases(
+            &mut ctx.artist_feedback_bias,
+            &mut ctx.tag_feedback_bias,
+            &mut ctx.skipped_track_keys,
+        );
+    }
+
+    pub fn record_playback_outcome(
+        &mut self,
+        outcome: PlaybackOutcome,
+        song_name: &str,
+        artists: &[String],
+        tags: &[(String, f32)],
+        is_auto_stream: bool,
+    ) {
+        let (parsed_artists, parsed_title) = parse_song_name(song_name);
+        let eff_artists = if artists.is_empty() {
+            &parsed_artists
+        } else {
+            artists
+        };
+        let canonical = canonical_track_key(eff_artists, &parsed_title);
+        self.feedback
+            .apply_outcome(outcome, &canonical, eff_artists, tags, is_auto_stream);
     }
 
     pub fn recent_artists_slice(&self) -> Vec<String> {
@@ -60,18 +127,29 @@ impl StreamingCoordinator {
     }
 
     /// Merges newly fetched recommendations into `candidate_pool`, enforcing guidelines
-    /// and canonical MBID + normalized key deduplication.
+    /// and canonical MBID + normalized key deduplication. Already-played allowed tracks are
+    /// stashed into `replay_pool` for small-catalog exhaustion fallback.
     pub fn add_candidates(
         &mut self,
         tracks: Vec<RecommendedTrack>,
         library_artists: &[String],
     ) {
         for track in tracks {
-            if self.is_played(&track) || !is_track_allowed(&track, &self.guidelines, library_artists)
-            {
+            if !is_track_allowed(&track, &self.guidelines, library_artists) {
                 continue;
             }
             let cand_key = canonical_track_key(&track.artists, &track.title);
+            if self.is_played(&track) {
+                let in_replay = self.replay_pool.iter().any(|existing| {
+                    (track.recording_mbid.is_some()
+                        && existing.recording_mbid == track.recording_mbid)
+                        || canonical_track_key(&existing.artists, &existing.title) == cand_key
+                });
+                if !in_replay {
+                    self.replay_pool.push(track);
+                }
+                continue;
+            }
             let duplicate = self.candidate_pool.iter().any(|existing| {
                 (track.recording_mbid.is_some() && existing.recording_mbid == track.recording_mbid)
                     || canonical_track_key(&existing.artists, &existing.title) == cand_key
@@ -96,29 +174,65 @@ impl StreamingCoordinator {
         let played_mbids = &self.played_mbids;
         let played_keys = &self.played_keys;
         self.candidate_pool.retain(|track| {
+            let key = canonical_track_key(&track.artists, &track.title);
             !is_in_playlist(&track.song_name())
                 && !is_track_played_in(played_mbids, played_keys, track)
+                && !ctx.skipped_track_keys.contains(&key)
                 && is_track_allowed(track, guidelines, library_artists)
         });
 
-        if self.candidate_pool.is_empty() {
-            return None;
+        if !self.candidate_pool.is_empty() {
+            let scored: Vec<(usize, f32)> = self
+                .candidate_pool
+                .iter()
+                .enumerate()
+                .map(|(i, track)| (i, score_candidate(track, ctx)))
+                .collect();
+
+            let top_score = scored.iter().map(|(_, s)| *s).fold(0.0f32, f32::max);
+            let chosen_idx = select_weighted_top_k(&scored, 8)?;
+            let picked = self.candidate_pool.swap_remove(chosen_idx);
+            return Some((picked, top_score));
         }
 
-        let scored: Vec<(usize, f32)> = self
-            .candidate_pool
+        // Small-catalog exhaustion fallback: reuse oldest allowed candidates outside skip cooldown.
+        self.replay_pool.retain(|track| {
+            let key = canonical_track_key(&track.artists, &track.title);
+            !is_in_playlist(&track.song_name())
+                && !ctx.skipped_track_keys.contains(&key)
+                && is_track_allowed(track, guidelines, library_artists)
+        });
+        if self.replay_pool.is_empty() {
+            return None;
+        }
+        let recent = self.played_history.recent_keys(30);
+        let non_recent: Vec<(usize, f32)> = self
+            .replay_pool
             .iter()
             .enumerate()
+            .filter(|(_, track)| {
+                let key = canonical_track_key(&track.artists, &track.title);
+                let mbid_recent = track
+                    .recording_mbid
+                    .as_ref()
+                    .map(|m| recent.contains(m))
+                    .unwrap_or(false);
+                !mbid_recent && !recent.contains(&key)
+            })
             .map(|(i, track)| (i, score_candidate(track, ctx)))
             .collect();
-
-        let top_score = scored
-            .iter()
-            .map(|(_, s)| *s)
-            .fold(0.0f32, f32::max);
-
-        let chosen_idx = select_weighted_top_k(&scored, 8)?;
-        let picked = self.candidate_pool.swap_remove(chosen_idx);
+        let candidates = if !non_recent.is_empty() {
+            non_recent
+        } else {
+            self.replay_pool
+                .iter()
+                .enumerate()
+                .map(|(i, track)| (i, score_candidate(track, ctx)))
+                .collect()
+        };
+        let top_score = candidates.iter().map(|(_, s)| *s).fold(0.0f32, f32::max);
+        let chosen_idx = select_weighted_top_k(&candidates, 8)?;
+        let picked = self.replay_pool.swap_remove(chosen_idx);
         Some((picked, top_score))
     }
 
@@ -136,7 +250,7 @@ impl StreamingCoordinator {
             artists
         };
         let canonical = canonical_track_key(eff_artists, &parsed_title);
-        self.played_keys.insert(canonical);
+        self.played_keys.insert(canonical.clone());
         if let Some(mbid) = recording_mbid
             && !mbid.is_empty()
         {
@@ -148,6 +262,24 @@ impl StreamingCoordinator {
                     self.recent_artists.pop_front();
                 }
                 self.recent_artists.push_back(artist.clone());
+            }
+        }
+
+        let history_limit = self.feedback.history_limit();
+        if let Some(history_path) = self.feedback.history_path() {
+            self.played_history.record(
+                PlayedHistoryEntry {
+                    canonical_key: canonical,
+                    recording_mbid: recording_mbid
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    artist: eff_artists.first().cloned().unwrap_or_default(),
+                    played_at: now_unix_secs(),
+                },
+                history_limit,
+            );
+            if let Err(err) = self.played_history.save(&history_path) {
+                log::warn!("Failed to save played history {:?}: {}", history_path, err);
             }
         }
     }
@@ -166,10 +298,14 @@ impl StreamingCoordinator {
     /// Resets all coordinator state on playlist switch.
     pub fn reset(&mut self) {
         self.candidate_pool.clear();
+        self.replay_pool.clear();
         self.played_mbids.clear();
         self.played_keys.clear();
+        self.played_history.clear();
+        self.feedback = PlaylistFeedbackState::default();
         self.recent_artists.clear();
         self.playlist_profile = TagProfile::default();
+        self.local_track_profile = TagProfile::default();
         self.seed_artists.clear();
         self.songs_played_since_refresh = 0;
         self.is_downloading = false;
@@ -281,5 +417,40 @@ mod tests {
         assert!(coordinator.recent_artists.is_empty());
         assert_eq!(coordinator.songs_played_since_refresh, 0);
         assert!(!coordinator.is_downloading);
+    }
+
+    #[test]
+    fn test_coordinator_persists_played_history_and_uses_small_catalog_fallback() {
+        let root =
+            std::env::temp_dir().join(format!("retro_test_coord_phist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut coord = StreamingCoordinator::new();
+        coord.load_playlist_state(&root, 100);
+        coord.mark_played("Alpha - Track One", Some("mbid-1"), &["Alpha".into()]);
+
+        let mut coord2 = StreamingCoordinator::new();
+        coord2.load_playlist_state(&root, 100);
+        let t1 = RecommendedTrack {
+            artists: vec!["Alpha".into()],
+            title: "Track One".into(),
+            recording_mbid: Some("mbid-1".into()),
+            source_artist: "Alpha".into(),
+            tags: vec![("synthwave".into(), 1.0)],
+            ..Default::default()
+        };
+        assert!(coord2.is_played(&t1));
+
+        // Simulate adding already-played catalog items into pool -> replay fallback works once
+        // outside recent-30 window while preserving strict unplayed behavior for candidate_pool.
+        coord2.add_candidates(vec![t1.clone()], &[]);
+        assert!(coord2.candidate_pool.is_empty());
+        coord2.played_history.clear();
+        let ctx = ScoringContext::default();
+        let picked = coord2.pick_candidate(|_| false, &ctx, &[]);
+        assert!(picked.is_some());
+        assert_eq!(picked.unwrap().0.title, "Track One");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

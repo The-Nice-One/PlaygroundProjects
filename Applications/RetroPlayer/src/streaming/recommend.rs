@@ -556,13 +556,26 @@ struct MbRecordingResponse {
 
 #[derive(Debug, Deserialize)]
 struct MbRecording {
+    #[serde(default)]
+    id: Option<String>,
     title: String,
     #[serde(default)]
     score: Option<serde_json::Value>,
+    #[serde(default)]
+    length: Option<u64>,
     #[serde(default, rename = "artist-credit")]
     artist_credit: Vec<MbArtistCredit>,
     #[serde(default)]
     releases: Vec<MbRelease>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRecordingLookup {
+    pub artists: Vec<String>,
+    pub title: String,
+    pub album: Option<String>,
+    pub recording_mbid: Option<String>,
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -590,63 +603,75 @@ fn mb_recording_score_as_u32(score: &Option<serde_json::Value>) -> u32 {
     }
 }
 
+fn resolve_mb_recording_entry(best: MbRecording) -> Option<ResolvedRecordingLookup> {
+    let score = mb_recording_score_as_u32(&best.score);
+    if score < 80 {
+        return None;
+    }
+    let artists: Vec<String> = best
+        .artist_credit
+        .into_iter()
+        .map(|ac| ac.name.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let album = best
+        .releases
+        .into_iter()
+        .next()
+        .map(|r| r.title.trim().to_string());
+    let title = best.title.trim().to_string();
+    if artists.is_empty() || title.is_empty() {
+        return None;
+    }
+    Some(ResolvedRecordingLookup {
+        artists,
+        title,
+        album,
+        recording_mbid: best
+            .id
+            .map(|id| id.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        duration_ms: best.length,
+    })
+}
+
 /// Queries MusicBrainz's recording endpoint to resolve canonical artist(s), track title,
-/// and album for a candidate artist and title pair. Tries exact query first, then flipped
+/// album, recording MBID, and duration. Tries exact query first, then flipped
 /// (in case the video was "Title - Artist").
-pub fn lookup_recording_metadata(
+pub fn lookup_recording_with_mbid(
     artist: &str,
     title: &str,
     limiter: &mut MbRateLimiter,
-) -> Option<(Vec<String>, String, Option<String>)> {
+) -> Option<ResolvedRecordingLookup> {
     if artist.is_empty() || title.is_empty() {
         return None;
     }
 
-    let search_musicbrainz = |a: &str,
-                              t: &str,
-                              lim: &mut MbRateLimiter|
-     -> Option<(Vec<String>, String, Option<String>)> {
-        lim.wait();
-        let query = format!(
-            "recording:\"{}\" AND artist:\"{}\"",
-            lucene_escape(t),
-            lucene_escape(a)
-        );
+    let search_musicbrainz =
+        |a: &str, t: &str, lim: &mut MbRateLimiter| -> Option<ResolvedRecordingLookup> {
+            lim.wait();
+            let query = format!(
+                "recording:\"{}\" AND artist:\"{}\"",
+                lucene_escape(t),
+                lucene_escape(a)
+            );
 
-        let response: MbRecordingResponse = call_with_retry(|agent| {
-            agent
-                .get("https://musicbrainz.org/ws/2/recording")
-                .set("User-Agent", USER_AGENT)
-                .timeout(std::time::Duration::from_secs(3))
-                .query("query", &query)
-                .query("fmt", "json")
-                .query("limit", "3")
-        })
-        .ok()?
-        .into_json()
-        .ok()?;
+            let response: MbRecordingResponse = call_with_retry(|agent| {
+                agent
+                    .get("https://musicbrainz.org/ws/2/recording")
+                    .set("User-Agent", USER_AGENT)
+                    .timeout(std::time::Duration::from_secs(3))
+                    .query("query", &query)
+                    .query("fmt", "json")
+                    .query("limit", "3")
+            })
+            .ok()?
+            .into_json()
+            .ok()?;
 
-        let best = response.recordings.into_iter().next()?;
-        let score = mb_recording_score_as_u32(&best.score);
-
-        if score >= 80 {
-            let artists: Vec<String> = best
-                .artist_credit
-                .into_iter()
-                .map(|ac| ac.name.trim().to_string())
-                .filter(|n| !n.is_empty())
-                .collect();
-            let album = best
-                .releases
-                .into_iter()
-                .next()
-                .map(|r| r.title.trim().to_string());
-            if !artists.is_empty() && !best.title.trim().is_empty() {
-                return Some((artists, best.title.trim().to_string(), album));
-            }
-        }
-        None
-    };
+            let best = response.recordings.into_iter().next()?;
+            resolve_mb_recording_entry(best)
+        };
 
     // 1. Try with (artist, title)
     if let Some(res) = search_musicbrainz(artist, title, limiter) {
@@ -659,6 +684,18 @@ pub fn lookup_recording_metadata(
     }
 
     None
+}
+
+/// Queries MusicBrainz's recording endpoint to resolve canonical artist(s), track title,
+/// and album for a candidate artist and title pair. Tries exact query first, then flipped
+/// (in case the video was "Title - Artist").
+#[allow(dead_code)]
+pub fn lookup_recording_metadata(
+    artist: &str,
+    title: &str,
+    limiter: &mut MbRateLimiter,
+) -> Option<(Vec<String>, String, Option<String>)> {
+    lookup_recording_with_mbid(artist, title, limiter).map(|r| (r.artists, r.title, r.album))
 }
 
 // ListenBrainz: LB Radio (artist & tag), popularity catalog, & metadata lookup.
@@ -1729,6 +1766,28 @@ mod tests {
         let top_tags: Vec<&str> = entry.tags.iter().map(|(t, _)| t.as_str()).collect();
         assert!(top_tags.contains(&"triphop"));
         assert!(top_tags.contains(&"trance"));
+    }
+
+    #[test]
+    fn test_parse_mb_recording_lookup_extracts_mbid_and_duration() {
+        let json = r#"{
+            "recordings": [{
+                "id": "rec-mbid-123",
+                "title": "Nightcall",
+                "score": 98,
+                "length": 258000,
+                "artist-credit": [{"name": "Kavinsky"}],
+                "releases": [{"title": "OutRun"}]
+            }]
+        }"#;
+        let parsed: MbRecordingResponse = serde_json::from_str(json).unwrap();
+        let best = parsed.recordings.into_iter().next().unwrap();
+        let resolved = resolve_mb_recording_entry(best).unwrap();
+        assert_eq!(resolved.artists, vec!["Kavinsky".to_string()]);
+        assert_eq!(resolved.title, "Nightcall");
+        assert_eq!(resolved.album.as_deref(), Some("OutRun"));
+        assert_eq!(resolved.recording_mbid.as_deref(), Some("rec-mbid-123"));
+        assert_eq!(resolved.duration_ms, Some(258_000));
     }
 
     #[test]
