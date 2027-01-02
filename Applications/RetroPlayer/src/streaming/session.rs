@@ -1,18 +1,22 @@
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
     mpsc::{Receiver, Sender, channel},
 };
 
-use rand::seq::SliceRandom;
-
-use super::library::LibraryIndex;
+use super::guidelines::PlaylistGuidelines;
+use super::library::{LibraryIndex, parse_song_name};
 use super::recommend::{
-    MbRateLimiter, RecommendedTrack, StreamingConfigSnapshot, artists_match,
-    generate_recommendations, lookup_recording_metadata, sanitize_filename,
+    ARTIST_PROFILE_CACHE_FILE, MbRateLimiter, RecommendedTrack, StreamingConfigSnapshot,
+    artists_match, generate_recommendations, load_artist_profile_cache, lookup_recording_metadata,
+    normalize_artist_name, sanitize_filename,
 };
+use super::scoring::{
+    ScoringContext, canonical_track_key, is_track_allowed, rank_candidates_for_ui,
+};
+use super::tags::TagProfile;
 use super::ytdlp;
 
 /// How many of the library's most-represented artists to use as recommendation
@@ -92,10 +96,19 @@ pub enum DownloadOrigin {
     },
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct TrackContext {
+    pub recording_mbid: Option<String>,
+    pub artists: Vec<String>,
+    pub tag_profile: TagProfile,
+}
+
 pub enum StreamingEvent {
     RecommendationsReady {
         generation: u64,
         tracks: Vec<RecommendedTrack>,
+        playlist_profile: TagProfile,
+        seed_artists: Vec<String>,
         ui_tracks: Vec<RecommendedTrack>,
         update_ui: bool,
     },
@@ -114,6 +127,9 @@ pub enum StreamingEvent {
         song_key: String,
         path: PathBuf,
         origin: DownloadOrigin,
+        recording_mbid: Option<String>,
+        artists: Vec<String>,
+        tags: Vec<(String, f32)>,
     },
     DownloadFailed(String, String),
     LyricsBackfillStarted {
@@ -150,6 +166,12 @@ pub struct StreamingSession {
     backfill_generation: Arc<AtomicU64>,
     pub ui_batch_size: usize,
     pub last_manual_anchor: Option<String>,
+    pub guidelines: PlaylistGuidelines,
+    pub playlist_profile: TagProfile,
+    pub seed_artists: Vec<String>,
+    pub library_artists: Vec<String>,
+    pub track_contexts: HashMap<String, TrackContext>,
+    pub scoring_context: ScoringContext,
     models_dir: Option<PathBuf>,
     tx: Sender<StreamingEvent>,
     rx: Receiver<StreamingEvent>,
@@ -175,6 +197,12 @@ impl StreamingSession {
             backfill_generation: Arc::new(AtomicU64::new(0)),
             ui_batch_size: ui_batch_size.max(1),
             last_manual_anchor: None,
+            guidelines: PlaylistGuidelines::default(),
+            playlist_profile: TagProfile::default(),
+            seed_artists: Vec::new(),
+            library_artists: Vec::new(),
+            track_contexts: HashMap::new(),
+            scoring_context: ScoringContext::default(),
             models_dir: None,
             tx,
             rx,
@@ -184,6 +212,64 @@ impl StreamingSession {
     pub fn with_models_dir(mut self, models_dir: PathBuf) -> Self {
         self.models_dir = Some(models_dir);
         self
+    }
+
+    pub fn set_guidelines(&mut self, guidelines: PlaylistGuidelines) {
+        self.guidelines = guidelines.clone();
+        self.scoring_context.guidelines = guidelines;
+    }
+
+    pub fn update_scoring_context(&mut self, ctx: ScoringContext) {
+        self.scoring_context = ctx;
+    }
+
+    pub fn register_track_context(&mut self, song_key: String, ctx: TrackContext) {
+        self.track_contexts.insert(song_key, ctx);
+    }
+
+    pub fn active_track_profile(
+        &self,
+        song_key: Option<&str>,
+        song_path: Option<&str>,
+        artist_cache_path: &Path,
+    ) -> Option<TagProfile> {
+        if let Some(key) = song_key
+            && let Some(ctx) = self.track_contexts.get(key)
+            && !ctx.tag_profile.is_empty()
+        {
+            return Some(ctx.tag_profile.clone());
+        }
+
+        let mut combined = TagProfile::default();
+        if let Some(path_str) = song_path
+            && !path_str.is_empty()
+        {
+            let file_tags = ytdlp::read_track_genre_and_mood(Path::new(path_str));
+            if !file_tags.is_empty() {
+                combined.merge_profile(&TagProfile::from_raw_names(&file_tags, 1.0), 1.0);
+            }
+        }
+
+        if let Some(key) = song_key {
+            let (artists, _) = parse_song_name(key);
+            if !artists.is_empty() {
+                let cache = load_artist_profile_cache(artist_cache_path, None);
+                for artist in artists {
+                    let norm = normalize_artist_name(&artist);
+                    if let Some(entry) = cache.get(&norm)
+                        && !entry.tags.is_empty()
+                    {
+                        combined.merge_profile(&TagProfile::from_weighted_pairs(&entry.tags), 0.75);
+                    }
+                }
+            }
+        }
+
+        if combined.is_empty() {
+            None
+        } else {
+            Some(combined)
+        }
     }
 
     pub fn backfill_generation(&self) -> u64 {
@@ -205,44 +291,83 @@ impl StreamingSession {
         self.recommendations.clear();
         self.global_pool.clear();
         self.unshown_pool.clear();
+        self.playlist_profile = TagProfile::default();
+        self.seed_artists.clear();
+        self.library_artists.clear();
+        self.track_contexts.clear();
+        self.scoring_context = ScoringContext {
+            guidelines: self.guidelines.clone(),
+            ..Default::default()
+        };
     }
 
     fn merge_into_pools(&mut self, incoming: &[RecommendedTrack]) {
         for track in incoming {
-            let song_name = track.song_name();
-            if !self
-                .global_pool
-                .iter()
-                .any(|existing| existing.song_name() == song_name)
-            {
+            if !is_track_allowed(track, &self.guidelines, &self.library_artists) {
+                continue;
+            }
+            let cand_key = canonical_track_key(&track.artists, &track.title);
+            let exists = self.global_pool.iter().any(|existing| {
+                (track.recording_mbid.is_some() && existing.recording_mbid == track.recording_mbid)
+                    || canonical_track_key(&existing.artists, &existing.title) == cand_key
+            });
+            if !exists {
                 self.global_pool.push(track.clone());
                 self.unshown_pool.push(track.clone());
             }
         }
     }
 
-    /// Draws up to `count` unseen tracks from `unshown_pool` (padding short tails from `global_pool`
-    /// so existing lists never regress into partial `N/A` slots) and updates `self.recommendations`.
+    /// Draws up to `count` eligible unseen tracks from `unshown_pool` ranked by
+    /// `scoring_context` (padding short tails from `global_pool` so UI slots stay full).
     pub fn take_next_ui_batch(&mut self, count: usize) -> Option<Vec<RecommendedTrack>> {
-        if self.unshown_pool.is_empty() || count == 0 {
+        if count == 0 {
+            return None;
+        }
+        let guidelines = &self.guidelines;
+        let lib_artists = &self.library_artists;
+        self.unshown_pool
+            .retain(|t| is_track_allowed(t, guidelines, lib_artists));
+        if self.unshown_pool.is_empty() {
             return None;
         }
 
-        let mut rng = rand::rng();
-        self.unshown_pool.shuffle(&mut rng);
-        let take_n = count.min(self.unshown_pool.len());
-        let mut batch: Vec<RecommendedTrack> = self.unshown_pool.drain(..take_n).collect();
+        let mut batch = rank_candidates_for_ui(
+            &self.unshown_pool,
+            &self.scoring_context,
+            &self.library_artists,
+            count,
+        );
+        if batch.is_empty() {
+            return None;
+        }
+        for picked in &batch {
+            let picked_key = canonical_track_key(&picked.artists, &picked.title);
+            if let Some(pos) = self.unshown_pool.iter().position(|t| {
+                (picked.recording_mbid.is_some() && t.recording_mbid == picked.recording_mbid)
+                    || canonical_track_key(&t.artists, &t.title) == picked_key
+            }) {
+                self.unshown_pool.swap_remove(pos);
+            }
+        }
 
         if batch.len() < count && self.global_pool.len() > batch.len() {
-            let mut fallback: Vec<RecommendedTrack> = self
+            let remaining_pool: Vec<RecommendedTrack> = self
                 .global_pool
                 .iter()
-                .filter(|t| !batch.iter().any(|b| b.song_name() == t.song_name()))
+                .filter(|t| {
+                    let k = canonical_track_key(&t.artists, &t.title);
+                    !batch.iter().any(|b| canonical_track_key(&b.artists, &b.title) == k)
+                })
                 .cloned()
                 .collect();
-            fallback.shuffle(&mut rng);
             let needed = count - batch.len();
-            batch.extend(fallback.into_iter().take(needed));
+            batch.extend(rank_candidates_for_ui(
+                &remaining_pool,
+                &self.scoring_context,
+                &self.library_artists,
+                needed,
+            ));
         }
 
         self.recommendations = batch.clone();
@@ -250,16 +375,21 @@ impl StreamingSession {
         Some(batch)
     }
 
-    /// Shuffles up to `count` tracks from `global_pool` into `self.recommendations` as a fallback
+    /// Scores up to `count` eligible tracks from `global_pool` into `self.recommendations`
     /// when returning to recommendations without unseen tracks left.
     pub fn restore_pool_batch_if_available(&mut self, count: usize) -> Option<Vec<RecommendedTrack>> {
         if self.global_pool.is_empty() || count == 0 {
             return None;
         }
-        let mut rng = rand::rng();
-        let mut batch = self.global_pool.clone();
-        batch.shuffle(&mut rng);
-        batch.truncate(count);
+        let batch = rank_candidates_for_ui(
+            &self.global_pool,
+            &self.scoring_context,
+            &self.library_artists,
+            count,
+        );
+        if batch.is_empty() {
+            return None;
+        }
         self.recommendations = batch.clone();
         Some(batch)
     }
@@ -272,7 +402,7 @@ impl StreamingSession {
         &mut self,
         library: LibraryIndex,
         config: StreamingConfigSnapshot,
-        mbid_cache_path: PathBuf,
+        profile_cache_path: PathBuf,
         mode: RefreshMode,
     ) {
         if mode == RefreshMode::UiAndPool {
@@ -282,17 +412,41 @@ impl StreamingSession {
             return;
         }
         self.refreshing = true;
+        self.library_artists = library.artist_names();
         let generation = self.refresh_generation;
+        let legacy_mbid_path = profile_cache_path
+            .parent()
+            .map(|p| p.join("mbid_cache.json"))
+            .filter(|p| p != &profile_cache_path);
+        let cache_file_path = if profile_cache_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "mbid_cache.json")
+        {
+            profile_cache_path
+                .parent()
+                .map(|p| p.join(ARTIST_PROFILE_CACHE_FILE))
+                .unwrap_or_else(|| profile_cache_path.clone())
+        } else {
+            profile_cache_path.clone()
+        };
 
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let seed_artists = library.seed_artists(SEED_ARTIST_COUNT);
-            let result =
-                generate_recommendations(&library, &seed_artists, &config, &mbid_cache_path);
+            let result = generate_recommendations(
+                &library,
+                &seed_artists,
+                &config,
+                &cache_file_path,
+                legacy_mbid_path.as_deref(),
+            );
             let event = match result {
-                Ok(tracks) => StreamingEvent::RecommendationsReady {
+                Ok(batch) => StreamingEvent::RecommendationsReady {
                     generation,
-                    tracks,
+                    tracks: batch.tracks,
+                    playlist_profile: batch.playlist_profile,
+                    seed_artists: batch.seed_artists,
                     ui_tracks: Vec::new(),
                     update_ui: false,
                 },
@@ -358,13 +512,16 @@ impl StreamingSession {
         std::thread::spawn(move || {
             let _ = tx.send(StreamingEvent::DownloadStarted(in_flight_key.clone()));
 
-            let result = (|| -> anyhow::Result<(String, PathBuf)> {
+            let download_mbid = track.recording_mbid.clone();
+            let download_tags = track.tags.clone();
+
+            let result = (|| -> anyhow::Result<(String, PathBuf, Vec<String>)> {
                 let ext = options.download_format.extension();
                 let initial_song_key = sanitize_filename(&track.song_name());
                 let initial_output_path = download_dir.join(format!("{}.{}", initial_song_key, ext));
                 if initial_output_path.exists() {
                     log::debug!("Reusing cached media file: {:?}", initial_output_path);
-                    return Ok((initial_song_key, initial_output_path));
+                    return Ok((initial_song_key, initial_output_path, track.artists.clone()));
                 }
 
                 let video_id = if let Some(id) = &track.video_id {
@@ -373,36 +530,45 @@ impl StreamingSession {
                     let query = ytdlp::search_query(&track);
                     let candidates = ytdlp::search(&options.ytdlp_path, &query, SEARCH_RESULT_COUNT)?;
                     let artist_string = track.artists.join(", ");
-                    let best = ytdlp::pick_best(&candidates, &artist_string, &track.title)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("no matching search results for {}", query)
-                        })?;
+                    let best = ytdlp::pick_best(
+                        &candidates,
+                        &artist_string,
+                        &track.title,
+                        track.duration_ms.map(|ms| ms as f64 / 1000.0),
+                        options.download_format,
+                    )
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("no matching search results for {}", query)
+                    })?;
                     best.id.clone()
                 };
 
-                // Tier 2: Query MusicBrainz for canonical metadata if possible
-                let mut limiter = MbRateLimiter::new();
-                let (final_artists, final_title, album) =
-                    if let Some(primary_artist) = track.artists.first() {
-                        if let Some((mb_artists, mb_title, mb_album)) =
-                            lookup_recording_metadata(primary_artist, &track.title, &mut limiter)
-                        {
-                            let mut combined = mb_artists;
-                            // Retain cover performer/collaborator if credited in track.artists
-                            if track.artists.len() > 1 {
-                                for extra in &track.artists[1..] {
-                                    if !combined.iter().any(|a| artists_match(a, extra)) {
-                                        combined.push(extra.clone());
-                                    }
+                // Tier 2: Skip redundant MusicBrainz lookup when ListenBrainz already supplied MBID + metadata.
+                let (final_artists, final_title, album) = if track.recording_mbid.is_some()
+                    && !track.artists.is_empty()
+                    && !track.title.trim().is_empty()
+                {
+                    (track.artists.clone(), track.title.clone(), track.album.clone())
+                } else if let Some(primary_artist) = track.artists.first() {
+                    let mut limiter = MbRateLimiter::new();
+                    if let Some((mb_artists, mb_title, mb_album)) =
+                        lookup_recording_metadata(primary_artist, &track.title, &mut limiter)
+                    {
+                        let mut combined = mb_artists;
+                        if track.artists.len() > 1 {
+                            for extra in &track.artists[1..] {
+                                if !combined.iter().any(|a| artists_match(a, extra)) {
+                                    combined.push(extra.clone());
                                 }
                             }
-                            (combined, mb_title, mb_album)
-                        } else {
-                            (track.artists.clone(), track.title.clone(), None)
                         }
+                        (combined, mb_title, mb_album)
                     } else {
-                        (track.artists.clone(), track.title.clone(), None)
-                    };
+                        (track.artists.clone(), track.title.clone(), track.album.clone())
+                    }
+                } else {
+                    (track.artists.clone(), track.title.clone(), track.album.clone())
+                };
 
                 let final_song_name = if final_artists.is_empty() {
                     final_title.clone()
@@ -414,7 +580,7 @@ impl StreamingSession {
                 let output_path = download_dir.join(format!("{}.{}", song_key, ext));
                 if output_path.exists() {
                     log::debug!("Reusing cached media file: {:?}", output_path);
-                    return Ok((song_key, output_path));
+                    return Ok((song_key, output_path, final_artists));
                 }
 
                 let staging_id = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -532,15 +698,18 @@ impl StreamingSession {
                 if let Some(content) = pending_lrc_save {
                     let _ = ytdlp::save_lrc_file(&output_path, &content);
                 }
-                Ok((song_key, output_path))
+                Ok((song_key, output_path, final_artists))
             })();
 
             let event = match result {
-                Ok((song_key, path)) => StreamingEvent::DownloadComplete {
+                Ok((song_key, path, final_artists)) => StreamingEvent::DownloadComplete {
                     in_flight_key,
                     song_key,
                     path,
                     origin,
+                    recording_mbid: download_mbid,
+                    artists: final_artists,
+                    tags: download_tags,
                 },
                 Err(e) => StreamingEvent::DownloadFailed(in_flight_key, e.to_string()),
             };
@@ -816,12 +985,20 @@ impl StreamingSession {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 StreamingEvent::RecommendationsReady {
-                    generation, tracks, ..
+                    generation,
+                    tracks,
+                    playlist_profile,
+                    seed_artists,
+                    ..
                 } => {
                     if generation != self.refresh_generation {
                         continue;
                     }
                     self.refreshing = false;
+                    self.playlist_profile = playlist_profile.clone();
+                    self.seed_artists = seed_artists.clone();
+                    self.scoring_context.playlist_profile = playlist_profile.clone();
+                    self.scoring_context.seed_artists = seed_artists.clone();
                     self.merge_into_pools(&tracks);
 
                     let should_update_ui = self.display_mode == StreamingDisplayMode::Recommendations
@@ -843,6 +1020,8 @@ impl StreamingSession {
                     events.push(StreamingEvent::RecommendationsReady {
                         generation,
                         tracks,
+                        playlist_profile,
+                        seed_artists,
                         ui_tracks,
                         update_ui: should_update_ui,
                     });
@@ -896,6 +1075,9 @@ impl StreamingSession {
                     song_key,
                     path,
                     origin,
+                    recording_mbid,
+                    artists,
+                    tags,
                 } => {
                     self.in_flight.remove(&in_flight_key);
                     if self.in_flight.is_empty() {
@@ -906,6 +1088,9 @@ impl StreamingSession {
                         song_key,
                         path,
                         origin,
+                        recording_mbid,
+                        artists,
+                        tags,
                     });
                 }
                 StreamingEvent::DownloadFailed(key, err) => {
@@ -982,6 +1167,7 @@ mod tests {
             source_artist: "Seed Artist".to_string(),
             recording_mbid: None,
             video_id: Some("cached_id_123".to_string()),
+            ..Default::default()
         };
         let song_key = sanitize_filename(&track.song_name());
         let cached_file = temp_dir.join(format!("{}.mp3", song_key));
@@ -1040,6 +1226,7 @@ mod tests {
             source_artist: "Seed Artist".to_string(),
             recording_mbid: None,
             video_id: Some("cached_id_123".to_string()),
+            ..Default::default()
         };
         let song_key = sanitize_filename(&track.song_name());
         // Only .mp3 exists while DownloadFormat::Mp4 is configured -> must NOT reuse .mp3.
@@ -1123,12 +1310,15 @@ mod tests {
             source_artist: "Seed".to_string(),
             recording_mbid: None,
             video_id: None,
+            ..Default::default()
         };
 
         // Emit RecommendationsReady event while in Search mode
         session.send_event(StreamingEvent::RecommendationsReady {
             generation: 0,
             tracks: vec![track.clone()],
+            playlist_profile: TagProfile::default(),
+            seed_artists: Vec::new(),
             ui_tracks: Vec::new(),
             update_ui: false,
         });
@@ -1162,6 +1352,7 @@ mod tests {
             source_artist: "Search".to_string(),
             recording_mbid: None,
             video_id: None,
+            ..Default::default()
         };
 
         // Late response arrives for query_a
@@ -1183,6 +1374,7 @@ mod tests {
             source_artist: artist.to_string(),
             recording_mbid: None,
             video_id: None,
+            ..Default::default()
         }
     }
 
@@ -1199,6 +1391,8 @@ mod tests {
         session.send_event(StreamingEvent::RecommendationsReady {
             generation: 0,
             tracks: initial,
+            playlist_profile: TagProfile::default(),
+            seed_artists: Vec::new(),
             ui_tracks: Vec::new(),
             update_ui: false,
         });
@@ -1217,6 +1411,8 @@ mod tests {
         session.send_event(StreamingEvent::RecommendationsReady {
             generation: 0,
             tracks: bg,
+            playlist_profile: TagProfile::default(),
+            seed_artists: Vec::new(),
             ui_tracks: Vec::new(),
             update_ui: false,
         });
@@ -1246,17 +1442,23 @@ mod tests {
         session.send_event(StreamingEvent::RecommendationsReady {
             generation: 0,
             tracks,
+            playlist_profile: TagProfile::default(),
+            seed_artists: Vec::new(),
             ui_tracks: Vec::new(),
             update_ui: false,
         });
         let _ = session.poll();
         assert_eq!(session.recommendations.len(), 3);
         assert_eq!(session.unshown_pool.len(), 1);
+        let remaining_unshown_title = session.unshown_pool[0].title.clone();
 
-        // Explicit Refresh draws the 1 unshown track + pads 2 from global_pool so there are no N/A slots
+        // Explicit Refresh draws the 1 unshown track + pads 2 unique tracks from global_pool so there are no N/A slots
         let batch = session.take_next_ui_batch(3).unwrap();
         assert_eq!(batch.len(), 3);
-        assert!(batch.iter().any(|t| t.title == "4"));
+        assert!(batch.iter().any(|t| t.title == remaining_unshown_title));
+        let unique_titles: std::collections::HashSet<&str> =
+            batch.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(unique_titles.len(), 3);
         assert!(session.unshown_pool.is_empty());
     }
 
@@ -1268,6 +1470,8 @@ mod tests {
         session.send_event(StreamingEvent::RecommendationsReady {
             generation: 0,
             tracks: vec![dummy_track("A", "1"), dummy_track("A", "2")],
+            playlist_profile: TagProfile::default(),
+            seed_artists: Vec::new(),
             ui_tracks: Vec::new(),
             update_ui: false,
         });
@@ -1279,6 +1483,8 @@ mod tests {
         session.send_event(StreamingEvent::RecommendationsReady {
             generation: 0,
             tracks: Vec::new(),
+            playlist_profile: TagProfile::default(),
+            seed_artists: Vec::new(),
             ui_tracks: Vec::new(),
             update_ui: false,
         });
@@ -1314,6 +1520,8 @@ mod tests {
         session.send_event(StreamingEvent::RecommendationsReady {
             generation: 0,
             tracks: vec![dummy_track("Old", "1"), dummy_track("Old", "2")],
+            playlist_profile: TagProfile::default(),
+            seed_artists: Vec::new(),
             ui_tracks: Vec::new(),
             update_ui: false,
         });
@@ -1334,6 +1542,8 @@ mod tests {
         session.send_event(StreamingEvent::RecommendationsReady {
             generation: 0,
             tracks: vec![dummy_track("Old", "Stale")],
+            playlist_profile: TagProfile::default(),
+            seed_artists: Vec::new(),
             ui_tracks: Vec::new(),
             update_ui: false,
         });
@@ -1621,6 +1831,63 @@ mod tests {
         // First track hits UnavailablePermanent and disables alignment for second track in batch.
         assert_eq!(finished, Some((1, 0, 1, 0)));
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_ui_batch_respects_guidelines_and_prefers_scoring_context() {
+        let mut session = StreamingSession::with_batch_size(2);
+        session.ui_refresh_pending = true;
+        session.set_guidelines(crate::streaming::guidelines::PlaylistGuidelines {
+            block_artists: vec!["Blocked Artist".to_string()],
+            prefer_genres: vec!["synthwave".to_string()],
+            ..Default::default()
+        });
+        session.update_scoring_context(crate::streaming::scoring::ScoringContext {
+            playlist_profile: crate::streaming::tags::TagProfile::from_raw_names(&["synthwave".into()], 1.0),
+            current_track_profile: Some(crate::streaming::tags::TagProfile::from_raw_names(&["synthwave".into()], 1.0)),
+            guidelines: session.guidelines.clone(),
+            ..Default::default()
+        });
+
+        let tracks = vec![
+            RecommendedTrack {
+                artists: vec!["Blocked Artist".to_string()],
+                title: "Bad".to_string(),
+                source_artist: "Blocked Artist".to_string(),
+                tags: vec![("synthwave".to_string(), 1.0)],
+                ..Default::default()
+            },
+            RecommendedTrack {
+                artists: vec!["Kavinsky".to_string()],
+                title: "Nightcall".to_string(),
+                source_artist: "Kavinsky".to_string(),
+                tags: vec![("synthwave".to_string(), 1.0)],
+                ..Default::default()
+            },
+            RecommendedTrack {
+                artists: vec!["Timecop1983".to_string()],
+                title: "On the Run".to_string(),
+                source_artist: "Timecop1983".to_string(),
+                tags: vec![("synthwave".to_string(), 0.9)],
+                ..Default::default()
+            },
+        ];
+
+        session.send_event(StreamingEvent::RecommendationsReady {
+            generation: 0,
+            tracks,
+            playlist_profile: crate::streaming::tags::TagProfile::default(),
+            seed_artists: vec!["Kavinsky".to_string()],
+            ui_tracks: Vec::new(),
+            update_ui: false,
+        });
+        let events = session.poll();
+        assert_eq!(events.len(), 1);
+        assert_eq!(session.recommendations.len(), 2);
+        assert!(session
+            .recommendations
+            .iter()
+            .all(|t| t.artists != vec!["Blocked Artist".to_string()]));
     }
 }
 

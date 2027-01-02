@@ -1,11 +1,14 @@
 pub mod align_adapter;
 pub mod cache;
 pub mod coordinator;
+pub mod guidelines;
 pub mod http;
 pub mod library;
 pub mod lyrics;
 pub mod recommend;
+pub mod scoring;
 pub mod session;
+pub mod tags;
 pub mod ytdlp;
 
 #[allow(unused_imports)]
@@ -13,6 +16,8 @@ pub use cache::{
     BackfillStatus, LyricsBackfillCache, normalize_cache_key, prune_cache, record_download,
 };
 pub use coordinator::StreamingCoordinator;
+#[allow(unused_imports)]
+pub use guidelines::{GuidelineStrictness, PlaylistGuidelines, load_playlist_guidelines};
 pub use library::LibraryIndex;
 #[allow(unused_imports)]
 pub use lyrics::{
@@ -23,3 +28,5 @@ pub use lyrics::{
 pub use recommend::{RecommendedTrack, StreamingConfigSnapshot};
 #[allow(unused_imports)]
 pub use session::{DownloadOptions, DownloadOrigin, RefreshMode, StreamingEvent, StreamingSession};
+#[allow(unused_imports)]
+pub use tags::TagProfile;

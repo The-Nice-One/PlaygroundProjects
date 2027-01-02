@@ -1,18 +1,40 @@
-use std::collections::HashSet;
-use super::recommend::{RecommendedTrack, artists_match};
+use std::collections::{HashSet, VecDeque};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeightedCandidate {
-    pub track: RecommendedTrack,
-    pub weight: u32,
-}
+use super::guidelines::PlaylistGuidelines;
+use super::library::parse_song_name;
+use super::recommend::RecommendedTrack;
+use super::scoring::{
+    ScoringContext, canonical_track_key, is_track_allowed, score_candidate, select_weighted_top_k,
+};
+use super::tags::TagProfile;
+
+const RECENT_ARTISTS_LIMIT: usize = 5;
 
 #[derive(Default)]
 pub struct StreamingCoordinator {
-    pub candidate_pool: Vec<WeightedCandidate>,
-    pub session_played: HashSet<String>,
+    pub candidate_pool: Vec<RecommendedTrack>,
+    pub guidelines: PlaylistGuidelines,
+    pub playlist_profile: TagProfile,
+    pub seed_artists: Vec<String>,
+    pub played_mbids: HashSet<String>,
+    pub played_keys: HashSet<String>,
+    pub recent_artists: VecDeque<String>,
     pub songs_played_since_refresh: usize,
     pub is_downloading: bool,
+}
+
+fn is_track_played_in(
+    played_mbids: &HashSet<String>,
+    played_keys: &HashSet<String>,
+    track: &RecommendedTrack,
+) -> bool {
+    if let Some(mbid) = &track.recording_mbid
+        && played_mbids.contains(mbid)
+    {
+        return true;
+    }
+    let key = canonical_track_key(&track.artists, &track.title);
+    played_keys.contains(&key) || played_keys.contains(&track.song_name())
 }
 
 impl StreamingCoordinator {
@@ -20,74 +42,114 @@ impl StreamingCoordinator {
         Self::default()
     }
 
-    /// Merges newly fetched recommendations into the candidate pool,
-    /// assigning weights based on seed artist representation in the library.
+    pub fn set_guidelines(&mut self, guidelines: PlaylistGuidelines) {
+        self.guidelines = guidelines;
+    }
+
+    pub fn set_playlist_profile(&mut self, profile: TagProfile, seed_artists: Vec<String>) {
+        self.playlist_profile = profile;
+        self.seed_artists = seed_artists;
+    }
+
+    pub fn recent_artists_slice(&self) -> Vec<String> {
+        self.recent_artists.iter().cloned().collect()
+    }
+
+    pub fn is_played(&self, track: &RecommendedTrack) -> bool {
+        is_track_played_in(&self.played_mbids, &self.played_keys, track)
+    }
+
+    /// Merges newly fetched recommendations into `candidate_pool`, enforcing guidelines
+    /// and canonical MBID + normalized key deduplication.
     pub fn add_candidates(
         &mut self,
         tracks: Vec<RecommendedTrack>,
-        seed_artists: &[String],
+        library_artists: &[String],
     ) {
-        const ARTIST_WEIGHT_SLOTS: [u32; 5] = [50, 30, 10, 5, 2];
-
         for track in tracks {
-            let song_name = track.song_name();
-            // Deduplicate against existing candidate pool or songs already played this session
-            if self.session_played.contains(&song_name)
-                || self.candidate_pool.iter().any(|c| c.track.song_name() == song_name)
+            if self.is_played(&track) || !is_track_allowed(&track, &self.guidelines, library_artists)
             {
                 continue;
             }
-
-            // Assign weight based on seed artist ranking
-            let artist_rank = seed_artists
-                .iter()
-                .position(|a| artists_match(a, &track.source_artist));
-            let weight = match artist_rank {
-                Some(rank) if rank < ARTIST_WEIGHT_SLOTS.len() => ARTIST_WEIGHT_SLOTS[rank],
-                _ => 5,
-            };
-
-            self.candidate_pool.push(WeightedCandidate { track, weight });
+            let cand_key = canonical_track_key(&track.artists, &track.title);
+            let duplicate = self.candidate_pool.iter().any(|existing| {
+                (track.recording_mbid.is_some() && existing.recording_mbid == track.recording_mbid)
+                    || canonical_track_key(&existing.artists, &existing.title) == cand_key
+            });
+            if !duplicate {
+                self.candidate_pool.push(track);
+            }
         }
     }
 
-    /// Picks a candidate track using weighted random sampling, removing it from the pool.
-    /// Excludes any tracks where `is_in_playlist` returns true or already played this session.
-    pub fn pick_candidate<F>(&mut self, is_in_playlist: F) -> Option<RecommendedTrack>
+    /// Dynamically filters and scores eligible candidates against `ctx`, picking via weighted top-K.
+    pub fn pick_candidate<F>(
+        &mut self,
+        is_in_playlist: F,
+        ctx: &ScoringContext,
+        library_artists: &[String],
+    ) -> Option<(RecommendedTrack, f32)>
     where
         F: Fn(&str) -> bool,
     {
-        // Purge any candidates that are already present in the playlist or played this session
-        self.candidate_pool
-            .retain(|c| !is_in_playlist(&c.track.song_name()) && !self.session_played.contains(&c.track.song_name()));
+        let guidelines = &ctx.guidelines;
+        let played_mbids = &self.played_mbids;
+        let played_keys = &self.played_keys;
+        self.candidate_pool.retain(|track| {
+            !is_in_playlist(&track.song_name())
+                && !is_track_played_in(played_mbids, played_keys, track)
+                && is_track_allowed(track, guidelines, library_artists)
+        });
 
         if self.candidate_pool.is_empty() {
             return None;
         }
 
-        let total_weight: u32 = self.candidate_pool.iter().map(|c| c.weight).sum();
-        if total_weight == 0 {
-            return Some(self.candidate_pool.swap_remove(0).track);
-        }
+        let scored: Vec<(usize, f32)> = self
+            .candidate_pool
+            .iter()
+            .enumerate()
+            .map(|(i, track)| (i, score_candidate(track, ctx)))
+            .collect();
 
-        use rand::Rng;
-        let mut rng = rand::rng();
-        let mut choice = rng.random_range(0..total_weight);
+        let top_score = scored
+            .iter()
+            .map(|(_, s)| *s)
+            .fold(0.0f32, f32::max);
 
-        for i in 0..self.candidate_pool.len() {
-            let w = self.candidate_pool[i].weight;
-            if choice < w {
-                return Some(self.candidate_pool.swap_remove(i).track);
-            }
-            choice -= w;
-        }
-
-        Some(self.candidate_pool.swap_remove(0).track)
+        let chosen_idx = select_weighted_top_k(&scored, 8)?;
+        let picked = self.candidate_pool.swap_remove(chosen_idx);
+        Some((picked, top_score))
     }
 
-    /// Marks an auto-streamed song as played for this session so it won't be re-picked.
-    pub fn mark_played(&mut self, song_name: &str) {
-        self.session_played.insert(song_name.to_string());
+    pub fn mark_played(
+        &mut self,
+        song_name: &str,
+        recording_mbid: Option<&str>,
+        artists: &[String],
+    ) {
+        self.played_keys.insert(song_name.to_string());
+        let (parsed_artists, parsed_title) = parse_song_name(song_name);
+        let eff_artists = if artists.is_empty() {
+            &parsed_artists
+        } else {
+            artists
+        };
+        let canonical = canonical_track_key(eff_artists, &parsed_title);
+        self.played_keys.insert(canonical);
+        if let Some(mbid) = recording_mbid
+            && !mbid.is_empty()
+        {
+            self.played_mbids.insert(mbid.to_string());
+        }
+        for artist in eff_artists {
+            if !artist.trim().is_empty() {
+                if self.recent_artists.len() >= RECENT_ARTISTS_LIMIT {
+                    self.recent_artists.pop_front();
+                }
+                self.recent_artists.push_back(artist.clone());
+            }
+        }
     }
 
     /// Increments the played counter and returns `true` if it's time to refresh recommendations (every 3 songs).
@@ -104,7 +166,11 @@ impl StreamingCoordinator {
     /// Resets all coordinator state on playlist switch.
     pub fn reset(&mut self) {
         self.candidate_pool.clear();
-        self.session_played.clear();
+        self.played_mbids.clear();
+        self.played_keys.clear();
+        self.recent_artists.clear();
+        self.playlist_profile = TagProfile::default();
+        self.seed_artists.clear();
         self.songs_played_since_refresh = 0;
         self.is_downloading = false;
     }
@@ -115,113 +181,104 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_add_candidates_and_weights() {
+    fn test_add_candidates_dedupes_and_applies_guidelines() {
         let mut coordinator = StreamingCoordinator::default();
-        let seeds = vec!["Daft Punk".to_string(), "Gorillaz".to_string()];
+        coordinator.set_guidelines(PlaylistGuidelines {
+            block_artists: vec!["Blocked".to_string()],
+            ..Default::default()
+        });
+
         let tracks = vec![
             RecommendedTrack {
                 artists: vec!["Daft Punk".into()],
                 title: "One More Time".into(),
                 source_artist: "Daft Punk".into(),
-                recording_mbid: None,
-                video_id: None,
+                recording_mbid: Some("mbid-1".into()),
+                ..Default::default()
             },
             RecommendedTrack {
-                artists: vec!["Gorillaz".into()],
-                title: "Feel Good Inc".into(),
-                source_artist: "Gorillaz".into(),
-                recording_mbid: None,
-                video_id: None,
+                artists: vec!["Daft Punk".into()],
+                title: "One More Time".into(),
+                source_artist: "Daft Punk".into(),
+                recording_mbid: Some("mbid-1".into()),
+                ..Default::default()
             },
             RecommendedTrack {
-                artists: vec!["Other".into()],
-                title: "Indie Track".into(),
-                source_artist: "Other".into(),
-                recording_mbid: None,
-                video_id: None,
+                artists: vec!["Blocked".into()],
+                title: "Skip Me".into(),
+                source_artist: "Blocked".into(),
+                ..Default::default()
             },
         ];
 
-        coordinator.add_candidates(tracks, &seeds);
-        assert_eq!(coordinator.candidate_pool.len(), 3);
-        assert_eq!(coordinator.candidate_pool[0].weight, 50); // Rank 0
-        assert_eq!(coordinator.candidate_pool[1].weight, 30); // Rank 1
-        assert_eq!(coordinator.candidate_pool[2].weight, 5);  // Fallback
+        coordinator.add_candidates(tracks, &[]);
+        assert_eq!(coordinator.candidate_pool.len(), 1);
+        assert_eq!(coordinator.candidate_pool[0].title, "One More Time");
     }
 
     #[test]
-    fn test_pick_candidate_removes_from_pool() {
+    fn test_pick_candidate_removes_and_respects_mbid_and_key_drift() {
         let mut coordinator = StreamingCoordinator::default();
-        let seeds = vec!["Daft Punk".to_string()];
         let tracks = vec![
             RecommendedTrack {
-                artists: vec!["Daft Punk".into()],
-                title: "Around the World".into(),
-                source_artist: "Daft Punk".into(),
-                recording_mbid: None,
-                video_id: None,
+                artists: vec!["Kavinsky".into()],
+                title: "Nightcall".into(),
+                source_artist: "Kavinsky".into(),
+                recording_mbid: Some("mbid-nightcall".into()),
+                tags: vec![("synthwave".into(), 1.0)],
+                ..Default::default()
             },
         ];
-        coordinator.add_candidates(tracks, &seeds);
+        coordinator.add_candidates(tracks, &[]);
         assert_eq!(coordinator.candidate_pool.len(), 1);
 
-        let picked = coordinator.pick_candidate(|_| false);
-        assert!(picked.is_some());
-        assert_eq!(picked.unwrap().title, "Around the World");
-        assert_eq!(coordinator.candidate_pool.len(), 0);
+        let ctx = ScoringContext {
+            current_track_profile: Some(TagProfile::from_raw_names(&["synthwave".into()], 1.0)),
+            ..Default::default()
+        };
+        let (picked, score) = coordinator
+            .pick_candidate(|_| false, &ctx, &[])
+            .unwrap();
+        assert_eq!(picked.title, "Nightcall");
+        assert!(score > 0.0);
+        assert!(coordinator.candidate_pool.is_empty());
+
+        // Mark played with a slightly differently formatted filename -> MBID + canonical key must block re-add
+        coordinator.mark_played("Kavinsky - Nightcall (Remastered)", Some("mbid-nightcall"), &["Kavinsky".into()]);
+        coordinator.add_candidates(vec![picked], &[]);
+        assert!(coordinator.candidate_pool.is_empty());
     }
 
     #[test]
     fn test_on_song_played_trigger() {
         let mut coordinator = StreamingCoordinator::default();
-        assert_eq!(coordinator.on_song_played(), false); // 1
-        assert_eq!(coordinator.on_song_played(), false); // 2
-        assert_eq!(coordinator.on_song_played(), true);  // 3 -> triggers refresh!
-        assert_eq!(coordinator.on_song_played(), false); // 1
-    }
-
-    #[test]
-    fn test_session_played_filter() {
-        let mut coordinator = StreamingCoordinator::default();
-        let seeds = vec!["Daft Punk".to_string()];
-        let tracks = vec![
-            RecommendedTrack {
-                artists: vec!["Daft Punk".into()],
-                title: "One More Time".into(),
-                source_artist: "Daft Punk".into(),
-                recording_mbid: None,
-                video_id: None,
-            },
-        ];
-
-        coordinator.mark_played("Daft Punk - One More Time");
-        coordinator.add_candidates(tracks, &seeds);
-        // Track was already played this session, so it should be ignored!
-        assert_eq!(coordinator.candidate_pool.len(), 0);
-        assert!(coordinator.pick_candidate(|_| false).is_none());
+        assert!(!coordinator.on_song_played());
+        assert!(!coordinator.on_song_played());
+        assert!(coordinator.on_song_played());
+        assert!(!coordinator.on_song_played());
     }
 
     #[test]
     fn test_reset_clears_all_state() {
         let mut coordinator = StreamingCoordinator::default();
-        let seeds = vec!["Daft Punk".to_string()];
-        let tracks = vec![
-            RecommendedTrack {
+        coordinator.add_candidates(
+            vec![RecommendedTrack {
                 artists: vec!["Daft Punk".into()],
                 title: "One More Time".into(),
                 source_artist: "Daft Punk".into(),
-                recording_mbid: None,
-                video_id: None,
-            },
-        ];
-        coordinator.add_candidates(tracks, &seeds);
-        coordinator.mark_played("Played Track");
+                ..Default::default()
+            }],
+            &[],
+        );
+        coordinator.mark_played("Played Track", Some("m1"), &["Daft Punk".into()]);
         coordinator.on_song_played();
         coordinator.is_downloading = true;
 
         coordinator.reset();
         assert!(coordinator.candidate_pool.is_empty());
-        assert!(coordinator.session_played.is_empty());
+        assert!(coordinator.played_mbids.is_empty());
+        assert!(coordinator.played_keys.is_empty());
+        assert!(coordinator.recent_artists.is_empty());
         assert_eq!(coordinator.songs_played_since_refresh, 0);
         assert!(!coordinator.is_downloading);
     }

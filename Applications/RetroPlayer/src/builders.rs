@@ -217,6 +217,29 @@ pub fn new_recommendations_grid(track_count: usize) -> Grid {
     grid
 }
 
+pub fn format_recommendation_label(track: &crate::streaming::RecommendedTrack) -> String {
+    let base = format!(
+        "⤓ {} - {} ← {}",
+        track.artists.join(", "),
+        track.title,
+        track.source_artist
+    );
+    if matches!(
+        track.source_kind,
+        crate::streaming::recommend::RecommendationSource::Search
+            | crate::streaming::recommend::RecommendationSource::Url
+    ) || track.tags.is_empty()
+    {
+        return base;
+    }
+    let top = track.top_tags(2);
+    if top.is_empty() {
+        base
+    } else {
+        format!("{} [{}]", base, top.join(", "))
+    }
+}
+
 pub fn update_recommendation_labels(
     recommendations: &mut Grid,
     tracks: &[crate::streaming::RecommendedTrack],
@@ -233,12 +256,7 @@ pub fn update_recommendation_labels(
 
     for i in 0..last_index {
         let label = match tracks.get(i) {
-            Some(track) => format!(
-                "⤓ {} - {} ← {}",
-                track.artists.join(", "),
-                track.title,
-                track.source_artist
-            ),
+            Some(track) => format_recommendation_label(track),
             None => "N/A".to_string(),
         };
         recommendations.data[i] = GridItem::Button(track_button(&label));
@@ -509,4 +527,43 @@ pub fn update_song_list(song_list: &mut Grid, player: &PlayerSession) {
                 .with(theme!().secondary)
                 .to_string(),
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::streaming::recommend::{RecommendationSource, RecommendedTrack};
+
+    #[test]
+    fn test_format_recommendation_label_includes_tags_for_recs_only() {
+        let rec = RecommendedTrack {
+            artists: vec!["Kavinsky".to_string()],
+            title: "Nightcall".to_string(),
+            source_artist: "Daft Punk".to_string(),
+            tags: vec![
+                ("synthwave".to_string(), 1.0),
+                ("electronic".to_string(), 0.7),
+                ("chill".to_string(), 0.4),
+            ],
+            source_kind: RecommendationSource::SimilarArtist,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_recommendation_label(&rec),
+            "⤓ Kavinsky - Nightcall ← Daft Punk [synthwave, electronic]"
+        );
+
+        let search = RecommendedTrack {
+            artists: vec!["Kavinsky".to_string()],
+            title: "Nightcall".to_string(),
+            source_artist: "Search".to_string(),
+            tags: vec![("synthwave".to_string(), 1.0)],
+            source_kind: RecommendationSource::Search,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_recommendation_label(&search),
+            "⤓ Kavinsky - Nightcall ← Search"
+        );
+    }
 }

@@ -35,7 +35,10 @@ use presence::*;
 use views::*;
 
 use crate::{
-    handlers::{trigger_lyrics_backfill, trigger_recommendation_refresh},
+    handlers::{
+        apply_playlist_guidelines, artist_profile_cache_path, build_scoring_context,
+        collect_lookahead_artists, trigger_lyrics_backfill, trigger_recommendation_refresh,
+    },
     streaming::{session::StreamingEvent, ytdlp},
     views::{control::ControlView, log::LogView, streaming::StreamingView},
 };
@@ -203,6 +206,19 @@ fn main() {
     )
     .with_models_dir(PROJECT_DIRECTORY.data_dir().join("alignment_models"));
     let mut streaming_coordinator = streaming::StreamingCoordinator::new();
+    if let Some(dir) = active_playlist_dir.as_deref().filter(|d| !d.is_empty()) {
+        apply_playlist_guidelines(
+            std::path::Path::new(dir),
+            &mut streaming_session,
+            &mut streaming_coordinator,
+        );
+    }
+    streaming_session.update_scoring_context(build_scoring_context(
+        &player,
+        &streaming_session,
+        &streaming_coordinator,
+        &artist_profile_cache_path(),
+    ));
     if configuration!().streaming.enabled {
         trigger_recommendation_refresh(
             &mut streaming_session,
@@ -258,7 +274,14 @@ fn main() {
 
                 if is_auto_stream {
                     if let Some((removed_name, _)) = player.advance_and_remove_current() {
-                        streaming_coordinator.mark_played(&removed_name);
+                        let ctx = streaming_session.track_contexts.get(&removed_name).cloned();
+                        streaming_coordinator.mark_played(
+                            &removed_name,
+                            ctx.as_ref().and_then(|c| c.recording_mbid.as_deref()),
+                            ctx.as_ref()
+                                .map(|c| c.artists.as_slice())
+                                .unwrap_or(&[]),
+                        );
                     }
                 } else {
                     player.next();
@@ -318,6 +341,12 @@ fn main() {
                             .ok();
 
                         update_song_list(&mut song_list, &player);
+                        streaming_session.update_scoring_context(build_scoring_context(
+                            &player,
+                            &streaming_session,
+                            &streaming_coordinator,
+                            &artist_profile_cache_path(),
+                        ));
                         let activity = build_activity(&player);
                         update_discord_rpc(&discord_rpc, &mut discord_rpc_handles, activity);
                     }
@@ -404,20 +433,34 @@ fn main() {
             match event {
                 StreamingEvent::RecommendationsReady {
                     tracks,
+                    playlist_profile,
+                    seed_artists,
                     ui_tracks,
                     update_ui,
                     ..
                 } => {
                     let library = crate::streaming::LibraryIndex::from_song_keys(&player.songs);
-                    let seed_artists = library.seed_artists(8);
-                    streaming_coordinator.add_candidates(tracks.clone(), &seed_artists);
+                    streaming_coordinator.set_playlist_profile(playlist_profile, seed_artists);
+                    streaming_coordinator.add_candidates(tracks.clone(), &library.artist_names());
+                    streaming_session.update_scoring_context(build_scoring_context(
+                        &player,
+                        &streaming_session,
+                        &streaming_coordinator,
+                        &artist_profile_cache_path(),
+                    ));
 
                     if update_ui {
                         update_recommendation_labels(&mut recommendations, &ui_tracks);
                     }
                     if let Some(entry) = logger!().get_entry(EntryId::Streaming) {
                         if tracks.is_empty() {
-                            entry.fail("Found 0 recommendations. Try adding more songs with 'Artist - Title' filenames.");
+                            if streaming_coordinator.guidelines.is_artist_restricted()
+                                || !streaming_coordinator.guidelines.allow_genres.is_empty()
+                            {
+                                entry.fail("Found 0 recommendations matching guidelines.json restrictions.");
+                            } else {
+                                entry.fail("Found 0 recommendations. Try adding more songs with 'Artist - Title' filenames.");
+                            }
                         } else {
                             entry.complete(format!(
                                 "Found {} tracks based on your library",
@@ -471,6 +514,9 @@ fn main() {
                     song_key,
                     path,
                     origin,
+                    recording_mbid,
+                    artists,
+                    tags,
                     ..
                 } => {
                     let cached_filename = path
@@ -541,7 +587,21 @@ fn main() {
                             }
                         }
                         playback_failures_in_row = 0;
+                        streaming_session.register_track_context(
+                            song_key.clone(),
+                            crate::streaming::session::TrackContext {
+                                recording_mbid,
+                                artists,
+                                tag_profile: crate::streaming::TagProfile::from_weighted_pairs(&tags),
+                            },
+                        );
                         update_song_list(&mut song_list, &player);
+                        streaming_session.update_scoring_context(build_scoring_context(
+                            &player,
+                            &streaming_session,
+                            &streaming_coordinator,
+                            &artist_profile_cache_path(),
+                        ));
                     }
                     if let Some(entry) = logger!().get_entry(EntryId::Streaming) {
                         entry.complete(format!("Download finished: {}", song_key));
@@ -613,9 +673,34 @@ fn main() {
                 }
 
                 if auto_stream_count < 2 {
-                    if let Some(candidate) =
-                        streaming_coordinator.pick_candidate(|name| player.songs.contains_key(name))
-                    {
+                    let library = crate::streaming::LibraryIndex::from_song_keys(&player.songs);
+                    let lib_artists = library.artist_names();
+                    let mut live_ctx = streaming_session.scoring_context.clone();
+                    live_ctx.lookahead_artists = collect_lookahead_artists(&player);
+                    live_ctx.recent_artists = streaming_coordinator.recent_artists_slice();
+
+                    if let Some((candidate, top_score)) = streaming_coordinator.pick_candidate(
+                        |name| player.songs.contains_key(name),
+                        &live_ctx,
+                        &lib_artists,
+                    ) {
+                        if top_score < 0.15 && !streaming_session.refreshing {
+                            let can_refresh = last_topup_refresh_attempt.map_or(true, |t| {
+                                t.elapsed() >= std::time::Duration::from_secs(60)
+                            });
+                            if can_refresh
+                                && (library.artist_count() > 0
+                                    || streaming_session.guidelines.has_seeds())
+                            {
+                                last_topup_refresh_attempt = Some(std::time::Instant::now());
+                                trigger_recommendation_refresh(
+                                    &mut streaming_session,
+                                    &player,
+                                    streaming::RefreshMode::PoolOnly,
+                                );
+                            }
+                        }
+
                         streaming_coordinator.is_downloading = true;
                         let config = configuration!();
                         let base_dir =
@@ -645,11 +730,9 @@ fn main() {
                     {
                         let can_refresh = last_topup_refresh_attempt
                             .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(60));
-                        let has_artists =
-                            crate::streaming::LibraryIndex::from_song_keys(&player.songs)
-                                .artist_count()
-                                > 0;
-                        if can_refresh && has_artists {
+                        let has_seeds = library.artist_count() > 0
+                            || streaming_session.guidelines.has_seeds();
+                        if can_refresh && has_seeds {
                             last_topup_refresh_attempt = Some(std::time::Instant::now());
                             trigger_recommendation_refresh(
                                 &mut streaming_session,

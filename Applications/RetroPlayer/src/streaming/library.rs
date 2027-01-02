@@ -34,6 +34,8 @@ pub struct LibraryIndex {
     known_tracks: HashSet<(String, String)>,
     /// artist name (original casing) -> number of tracks by that artist in the library.
     artist_counts: Vec<(String, u32)>,
+    /// (artist_lowercase, first non-empty track title) for homonym MBID disambiguation.
+    sample_titles: Vec<(String, String)>,
 }
 
 impl LibraryIndex {
@@ -43,11 +45,17 @@ impl LibraryIndex {
     pub fn build<'a, I: IntoIterator<Item = &'a str>>(song_names: I) -> Self {
         let mut known_tracks = HashSet::new();
         let mut counts: Vec<(String, u32)> = Vec::new();
+        let mut sample_titles: Vec<(String, String)> = Vec::new();
 
         for song_name in song_names {
             let (artists, title) = parse_song_name(song_name);
             for artist in &artists {
-                known_tracks.insert((artist.to_lowercase(), title.to_lowercase()));
+                let lower_artist = artist.to_lowercase();
+                known_tracks.insert((lower_artist.clone(), title.to_lowercase()));
+
+                if !title.is_empty() && !sample_titles.iter().any(|(a, _)| a == &lower_artist) {
+                    sample_titles.push((lower_artist, title.clone()));
+                }
 
                 if let Some(existing) = counts.iter_mut().find(|(name, _)| name == artist) {
                     existing.1 += 1;
@@ -60,11 +68,32 @@ impl LibraryIndex {
         Self {
             known_tracks,
             artist_counts: counts,
+            sample_titles,
         }
     }
 
     pub fn artist_count(&self) -> usize {
         self.artist_counts.len()
+    }
+
+    pub fn sample_title_for_artist(&self, artist: &str) -> Option<&str> {
+        let target = artist.to_lowercase();
+        self.sample_titles
+            .iter()
+            .find(|(a, _)| a == &target)
+            .map(|(_, t)| t.as_str())
+    }
+
+    pub fn artist_names(&self) -> Vec<String> {
+        self.artist_counts.iter().map(|(a, _)| a.clone()).collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn contains_artist(&self, artist: &str) -> bool {
+        let target = artist.to_lowercase();
+        self.artist_counts
+            .iter()
+            .any(|(a, _)| a.to_lowercase() == target)
     }
 
     /// Convenience constructor matching `PlayerSession.songs: IndexMap<String, String>`
@@ -84,5 +113,20 @@ impl LibraryIndex {
         let mut sorted = self.artist_counts.clone();
         sorted.sort_by(|a, b| b.1.cmp(&a.1));
         sorted.into_iter().take(n).map(|(name, _)| name).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_library_index_artist_lookup_and_sample_title() {
+        let index = LibraryIndex::build(["Jamie Duffy - Solas", "Daft Punk - Discovery", "Jamie Duffy - Eyrie"]);
+        assert!(index.contains_artist("jamie duffy"));
+        assert!(!index.contains_artist("Unknown"));
+        assert_eq!(index.sample_title_for_artist("Jamie Duffy"), Some("Solas"));
+        assert_eq!(index.sample_title_for_artist("Missing"), None);
+        assert_eq!(index.artist_names().len(), 2);
     }
 }

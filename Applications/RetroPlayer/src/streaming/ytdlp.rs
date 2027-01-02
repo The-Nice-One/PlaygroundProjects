@@ -454,6 +454,11 @@ pub fn parse_candidate(candidate: YtdlpCandidate, query: &str) -> RecommendedTra
         )
     };
 
+    let source_kind = if is_url(query) {
+        super::recommend::RecommendationSource::Url
+    } else {
+        super::recommend::RecommendationSource::Search
+    };
     let source = if is_url(query) {
         "URL".to_string()
     } else {
@@ -466,34 +471,66 @@ pub fn parse_candidate(candidate: YtdlpCandidate, query: &str) -> RecommendedTra
         source_artist: source,
         recording_mbid: None,
         video_id: Some(candidate.id),
+        source_kind,
+        ..Default::default()
     }
 }
 
-/// Picks the best-matching candidate from a search result list for a given artist/title pair.
+/// Picks the best-matching candidate from a search result list for a given artist/title pair,
+/// factoring in variant/junk penalties, expected MusicBrainz duration, and `DownloadFormat`
+/// source preferences (`- Topic` / Official Audio for MP3 vs Official Music Video / Topic for MP4).
 pub fn pick_best<'a>(
     candidates: &'a [YtdlpCandidate],
     artist: &str,
     title: &str,
+    expected_duration_secs: Option<f64>,
+    download_format: crate::configuration::DownloadFormat,
 ) -> Option<&'a YtdlpCandidate> {
     if candidates.is_empty() {
         return None;
     }
 
-    let title_tokens: Vec<String> = title
-        .to_lowercase()
+    let title_lower = title.to_lowercase();
+    let title_tokens: Vec<String> = title_lower
         .split_whitespace()
         .map(|s| s.to_string())
         .collect();
-    let artist_tokens: Vec<String> = artist
-        .to_lowercase()
+    let artist_lower = artist.to_lowercase();
+    let artist_tokens: Vec<String> = artist_lower
         .split_whitespace()
         .map(|s| s.to_string())
         .collect();
+
+    const SEVERE_JUNK_KEYWORDS: &[&str] = &["reaction", "tutorial", "1 hour", "1hr", "hour loop"];
+    const VARIANT_KEYWORDS: &[&str] = &[
+        "cover",
+        "karaoke",
+        "nightcore",
+        "slowed",
+        "reverb",
+        "8d audio",
+        "loop",
+        "live",
+        "concert",
+        "remix",
+        "tribute",
+        "performed by",
+    ];
 
     let mut best: Option<(&YtdlpCandidate, i64)> = None;
 
     for candidate in candidates {
         let candidate_lower = candidate.title.to_lowercase();
+        let uploader_lower = candidate
+            .uploader
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        let channel_lower = candidate
+            .channel
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
 
         let title_matches = title_tokens
             .iter()
@@ -501,14 +538,84 @@ pub fn pick_best<'a>(
             .count() as i64;
         let artist_matches = artist_tokens
             .iter()
-            .filter(|t| candidate_lower.contains(t.as_str()))
+            .filter(|t| candidate_lower.contains(t.as_str()) || uploader_lower.contains(t.as_str()))
             .count() as i64;
 
         let mut score = title_matches * 10 + artist_matches * 3;
 
-        let duration = candidate.duration.unwrap_or(0.0);
-        if duration < 30.0 || duration > 900.0 {
+        if let Some(duration) = candidate.duration {
+            if duration < 30.0 || duration > 900.0 {
+                score -= 25;
+            }
+            if let Some(expected) = expected_duration_secs.filter(|&d| d > 0.0) {
+                let diff = (duration - expected).abs();
+                match download_format {
+                    crate::configuration::DownloadFormat::Mp3 => {
+                        if diff <= 8.0 {
+                            score += 25;
+                        } else if diff <= 20.0 {
+                            score += 10;
+                        } else if diff > 60.0 {
+                            score -= 60;
+                        } else if diff > 30.0 {
+                            score -= 25;
+                        }
+                    }
+                    crate::configuration::DownloadFormat::Mp4 => {
+                        if diff <= 25.0 {
+                            score += 20;
+                        } else if diff <= 45.0 {
+                            score += 5;
+                        } else if diff > 90.0 {
+                            score -= 50;
+                        }
+                    }
+                }
+            }
+        } else {
             score -= 20;
+        }
+
+        for kw in SEVERE_JUNK_KEYWORDS {
+            if candidate_lower.contains(kw) && !title_lower.contains(kw) {
+                score -= 80;
+            }
+        }
+        for kw in VARIANT_KEYWORDS {
+            if candidate_lower.contains(kw) && !title_lower.contains(kw) {
+                score -= 60;
+            }
+        }
+
+        let is_topic = uploader_lower.ends_with("- topic") || channel_lower.ends_with("- topic");
+        let is_official_audio = candidate_lower.contains("official audio");
+        let is_official_mv = candidate_lower.contains("official music video")
+            || candidate_lower.contains("official video");
+        let is_vevo = uploader_lower.contains("vevo") || channel_lower.contains("vevo");
+        let channel_matches_artist = !artist_tokens.is_empty()
+            && artist_tokens
+                .iter()
+                .all(|tok| uploader_lower.contains(tok) || channel_lower.contains(tok));
+
+        match download_format {
+            crate::configuration::DownloadFormat::Mp3 => {
+                if is_topic {
+                    score += 25;
+                } else if is_official_audio {
+                    score += 20;
+                } else if channel_matches_artist || is_vevo {
+                    score += 15;
+                }
+            }
+            crate::configuration::DownloadFormat::Mp4 => {
+                if is_official_mv {
+                    score += 25;
+                } else if is_vevo || (channel_matches_artist && !is_topic) {
+                    score += 20;
+                } else if is_topic || is_official_audio {
+                    score += 15;
+                }
+            }
         }
 
         if best.is_none() || score > best.unwrap().1 {
@@ -1157,6 +1264,42 @@ pub fn read_track_metadata(path: &Path) -> TrackFileMetadata {
     }
 }
 
+/// Reads normalized genre and mood tags embedded in a single local audio/MP4 file.
+pub fn read_track_genre_and_mood(path: &Path) -> Vec<String> {
+    use lofty::file::TaggedFileExt;
+    use lofty::probe::Probe;
+    use lofty::tag::ItemKey;
+
+    let Ok(probe) = Probe::open(path) else {
+        return Vec::new();
+    };
+    let Ok(tagged_file) = probe.read() else {
+        return Vec::new();
+    };
+    let Some(tag) = tagged_file.primary_tag().or_else(|| tagged_file.first_tag()) else {
+        return Vec::new();
+    };
+
+    let mut raw = Vec::new();
+    for g in tag.get_strings(&ItemKey::Genre) {
+        for part in g.split([',', ';', '/']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                raw.push(trimmed.to_string());
+            }
+        }
+    }
+    for m in tag.get_strings(&ItemKey::Mood) {
+        for part in m.split([',', ';', '/']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                raw.push(trimmed.to_string());
+            }
+        }
+    }
+    super::tags::normalize_tag_list(&raw)
+}
+
 pub fn embed_lyrics_only(path: &Path, lyrics_content: &str) -> anyhow::Result<()> {
     use lofty::config::WriteOptions;
     use lofty::file::{FileType, TaggedFileExt};
@@ -1703,5 +1846,97 @@ mod tests {
             .windows(2)
             .any(|w| w == ["-vf", "scale=-2:'min(ih,720)'"]));
         assert!(cmp_args.windows(2).any(|w| w == ["-b:a", "128k"]));
+    }
+
+    #[test]
+    fn test_pick_best_format_aware_and_junk_rejection() {
+        use crate::configuration::DownloadFormat;
+
+        let topic = YtdlpCandidate {
+            id: "topic_id".to_string(),
+            title: "Nightcall".to_string(),
+            duration: Some(258.0),
+            uploader: Some("Kavinsky - Topic".to_string()),
+            channel: Some("Kavinsky - Topic".to_string()),
+            artist: Some("Kavinsky".to_string()),
+            track: Some("Nightcall".to_string()),
+        };
+        let mv = YtdlpCandidate {
+            id: "mv_id".to_string(),
+            title: "Kavinsky - Nightcall (Official Music Video)".to_string(),
+            duration: Some(274.0),
+            uploader: Some("KavinskyVEVO".to_string()),
+            channel: Some("Kavinsky".to_string()),
+            artist: None,
+            track: None,
+        };
+        let nightcore = YtdlpCandidate {
+            id: "nc_id".to_string(),
+            title: "Kavinsky - Nightcall (Nightcore / Slowed + Reverb)".to_string(),
+            duration: Some(210.0),
+            uploader: Some("Random Mixes".to_string()),
+            channel: None,
+            artist: None,
+            track: None,
+        };
+        let hour_loop = YtdlpCandidate {
+            id: "loop_id".to_string(),
+            title: "Kavinsky - Nightcall (1 Hour Loop)".to_string(),
+            duration: Some(3600.0),
+            uploader: Some("Loop Channel".to_string()),
+            channel: None,
+            artist: None,
+            track: None,
+        };
+
+        let candidates = vec![nightcore, hour_loop, mv.clone(), topic.clone()];
+
+        let best_mp3 =
+            pick_best(&candidates, "Kavinsky", "Nightcall", Some(258.0), DownloadFormat::Mp3)
+                .unwrap();
+        assert_eq!(best_mp3.id, "topic_id");
+
+        let best_mp4 =
+            pick_best(&candidates, "Kavinsky", "Nightcall", Some(258.0), DownloadFormat::Mp4)
+                .unwrap();
+        assert_eq!(best_mp4.id, "mv_id");
+    }
+
+    #[test]
+    fn test_read_track_genre_and_mood_from_mp4() {
+        use lofty::config::{ParseOptions, WriteOptions};
+        use lofty::file::AudioFile;
+        use lofty::mp4::{Atom, AtomData, AtomIdent, Mp4File};
+        use lofty::tag::TagExt;
+
+        let root = std::env::temp_dir().join(format!("retro_test_read_gm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mp4 = root.join("Kavinsky - Nightcall.mp4");
+        crate::playback::write_minimal_mp4(&mp4).unwrap();
+        ensure_mp4_meta_for_faststart(&mp4).unwrap();
+        let mut mp4_file = {
+            let mut f = std::fs::File::open(&mp4).unwrap();
+            Mp4File::read_from(&mut f, ParseOptions::new()).unwrap()
+        };
+        let mut ilst = mp4_file.remove_ilst().unwrap_or_default();
+        ilst.replace_atom(Atom::new(
+            AtomIdent::Fourcc(*b"\xa9gen"),
+            AtomData::UTF8("Synthwave".to_string()),
+        ));
+        ilst.replace_atom(Atom::new(
+            AtomIdent::Freeform {
+                mean: std::borrow::Cow::Borrowed("com.apple.iTunes"),
+                name: std::borrow::Cow::Borrowed("MOOD"),
+            },
+            AtomData::UTF8("Nocturnal".to_string()),
+        ));
+        ilst.save_to_path(&mp4, WriteOptions::default()).unwrap();
+
+        let tags = read_track_genre_and_mood(&mp4);
+        assert_eq!(tags, vec!["synthwave".to_string(), "nocturnal".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

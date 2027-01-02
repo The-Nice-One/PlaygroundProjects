@@ -49,18 +49,17 @@ pub(crate) fn parse_retry_delay_secs(
     parsed.clamp(1, 5)
 }
 
-/// Executes a request built against the shared `http_agent()`, retrying on
+/// Executes a pre-built request closure against the shared `http_agent()`, retrying on
 /// transient TLS/connection errors (`UnexpectedEof`, reset) and HTTP `429`/`503`
 /// rate-limit responses.
-pub fn call_with_retry<F>(build_req: F) -> anyhow::Result<ureq::Response>
+pub fn call_with_retry_result<F>(send_req: F) -> anyhow::Result<ureq::Response>
 where
-    F: Fn(&ureq::Agent) -> ureq::Request,
+    F: Fn(&ureq::Agent) -> Result<ureq::Response, ureq::Error>,
 {
     let agent = http_agent();
 
     for attempt in 0..MAX_ATTEMPTS {
-        let req = build_req(agent);
-        match req.call() {
+        match send_req(agent) {
             Ok(resp) => return Ok(resp),
             Err(ureq::Error::Status(status, resp)) => {
                 if (status == 429 || status == 503) && attempt + 1 < MAX_ATTEMPTS {
@@ -85,7 +84,8 @@ where
             }
             Err(ureq::Error::Transport(err)) => {
                 if attempt + 1 < MAX_ATTEMPTS {
-                    let backoff_ms = TRANSPORT_BACKOFF_MS[attempt.min(TRANSPORT_BACKOFF_MS.len() - 1)];
+                    let backoff_ms =
+                        TRANSPORT_BACKOFF_MS[attempt.min(TRANSPORT_BACKOFF_MS.len() - 1)];
                     debug!(
                         "Transport error ({}); retrying in {}ms (attempt {}/{})",
                         err,
@@ -102,6 +102,16 @@ where
     }
 
     unreachable!("retry loop always returns on final attempt")
+}
+
+/// Executes a request built against the shared `http_agent()`, retrying on
+/// transient TLS/connection errors (`UnexpectedEof`, reset) and HTTP `429`/`503`
+/// rate-limit responses.
+pub fn call_with_retry<F>(build_req: F) -> anyhow::Result<ureq::Response>
+where
+    F: Fn(&ureq::Agent) -> ureq::Request,
+{
+    call_with_retry_result(|agent| build_req(agent).call())
 }
 
 #[cfg(test)]

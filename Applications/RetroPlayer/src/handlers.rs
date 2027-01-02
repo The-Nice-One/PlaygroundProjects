@@ -203,6 +203,73 @@ pub fn handle_audio_controls(
     }
 }
 
+pub fn artist_profile_cache_path() -> PathBuf {
+    PROJECT_DIRECTORY
+        .data_dir()
+        .join(crate::streaming::recommend::ARTIST_PROFILE_CACHE_FILE)
+}
+
+pub fn apply_playlist_guidelines(
+    playlist_dir: &std::path::Path,
+    streaming: &mut StreamingSession,
+    coordinator: &mut crate::streaming::StreamingCoordinator,
+) {
+    let res = crate::streaming::load_playlist_guidelines(playlist_dir);
+    if let Some(err) = res.error {
+        warn!("Playlist guidelines error in {:?}: {}", playlist_dir, err);
+        logger!().add_entry(EntryId::Streaming, Entry::new(err));
+    } else if res.exists
+        && let Some(summary) = res.guidelines.summary()
+    {
+        logger!().add_entry(
+            EntryId::Streaming,
+            Entry::new_complete(format!("Guidelines active: {}", summary)),
+        );
+    }
+    streaming.set_guidelines(res.guidelines.clone());
+    coordinator.set_guidelines(res.guidelines);
+}
+
+pub fn collect_lookahead_artists(player: &PlayerSession) -> Vec<String> {
+    let start = (player.current_index + 1).min(player.songs.len());
+    let end = (player.current_index + 5).min(player.songs.len());
+    let mut out = Vec::new();
+    for i in start..end {
+        if let Some((key, _)) = player.songs.get_index(i) {
+            let (artists, _) = crate::streaming::library::parse_song_name(key);
+            out.extend(artists);
+        }
+    }
+    out
+}
+
+pub fn build_scoring_context(
+    player: &PlayerSession,
+    streaming: &StreamingSession,
+    coordinator: &crate::streaming::StreamingCoordinator,
+    profile_cache_path: &std::path::Path,
+) -> crate::streaming::scoring::ScoringContext {
+    let (cur_key, cur_path) = match player.current() {
+        Some((k, p)) => (Some(k.as_str()), Some(p.as_str())),
+        None => (None, None),
+    };
+    let current_artists = cur_key
+        .map(|k| crate::streaming::library::parse_song_name(k).0)
+        .unwrap_or_default();
+    let current_track_profile =
+        streaming.active_track_profile(cur_key, cur_path, profile_cache_path);
+
+    crate::streaming::scoring::ScoringContext {
+        playlist_profile: coordinator.playlist_profile.clone(),
+        current_track_profile,
+        current_artists,
+        lookahead_artists: collect_lookahead_artists(player),
+        recent_artists: coordinator.recent_artists_slice(),
+        seed_artists: coordinator.seed_artists.clone(),
+        guidelines: coordinator.guidelines.clone(),
+    }
+}
+
 pub fn trigger_recommendation_refresh(
     streaming: &mut StreamingSession,
     player: &PlayerSession,
@@ -218,10 +285,12 @@ pub fn trigger_recommendation_refresh(
     let library = LibraryIndex::from_song_keys(&player.songs);
     let artist_count = library.artist_count();
 
-    if artist_count == 0 {
+    if artist_count == 0 && !streaming.guidelines.has_seeds() {
         streaming.send_event(crate::streaming::StreamingEvent::RecommendationsReady {
             generation: streaming.refresh_generation,
             tracks: Vec::new(),
+            playlist_profile: crate::streaming::TagProfile::default(),
+            seed_artists: Vec::new(),
             ui_tracks: Vec::new(),
             update_ui: false,
         });
@@ -236,14 +305,27 @@ pub fn trigger_recommendation_refresh(
         )),
     );
 
+    let (active_artist, active_song_title) = player
+        .current()
+        .map(|(k, _)| {
+            let (artists, title) = crate::streaming::library::parse_song_name(k);
+            (
+                artists.into_iter().next(),
+                if title.is_empty() { None } else { Some(title) },
+            )
+        })
+        .unwrap_or((None, None));
+
     let per_fetch = configuration!().streaming.recommendations_per_fetch;
     let config = StreamingConfigSnapshot {
         recommendations_per_fetch: per_fetch,
         pool_size: per_fetch.max(40),
         listenbrainz_mode: configuration!().streaming.listenbrainz_mode.clone(),
+        guidelines: streaming.guidelines.clone(),
+        active_artist,
+        active_song_title,
     };
-    let mbid_cache_path = PROJECT_DIRECTORY.data_dir().join("mbid_cache.json");
-    streaming.refresh_recommendations(library, config, mbid_cache_path, mode);
+    streaming.refresh_recommendations(library, config, artist_profile_cache_path(), mode);
 }
 
 pub fn trigger_lyrics_backfill(
@@ -513,6 +595,14 @@ pub fn handle_playlist_controls(
         player.shuffle();
     }
     update_song_list(song_list, player);
+    apply_playlist_guidelines(std::path::Path::new(&path), streaming, streaming_coordinator);
+    let ctx = build_scoring_context(
+        player,
+        streaming,
+        streaming_coordinator,
+        &artist_profile_cache_path(),
+    );
+    streaming.update_scoring_context(ctx);
 
     set_recommendations_loading(recommendations);
     trigger_recommendation_refresh(
